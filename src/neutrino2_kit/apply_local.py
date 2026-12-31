@@ -37,7 +37,18 @@ def apply(root, reload=False):
     bindir = home / ".local/bin"
     python = shlex.quote(sys.executable)
     launcher = shlex.quote(str(ADAPTERS / "codex-isolated/codex-neutrino2"))
-    kit = shlex.quote(str(Path(sys.executable).with_name("neutrino2-kit")))
+    kit_path = Path(sys.executable).with_name("neutrino2-kit")
+    if not kit_path.is_file():
+        # Source-only runs have no installed console script.
+        kit_path = worker / "neutrino2-kit"
+        source = shlex.quote(str(Path(__file__).resolve().parents[1]))
+        replace_file(
+            kit_path,
+            f'#!/bin/sh\nexport PYTHONPATH={source}${{PYTHONPATH:+:$PYTHONPATH}}\n'
+            f'exec {python} -m neutrino2_kit.cli "$@"\n',
+            executable=True,
+        )
+    kit = shlex.quote(str(kit_path))
     replace_file(
         bindir / "codex-neutrino2",
         f'#!/bin/sh\nexport NEUTRINO2_PYTHON={python} NEUTRINO2_KIT={kit}\nexec sh {launcher} "$@"\n',

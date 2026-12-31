@@ -6,5 +6,7 @@ from filelock import FileLock
 
 
 def file_lock(path: Path, timeout_sec: float = 120) -> FileLock:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    parent = path.parent
+    if not parent.is_dir():
+        parent.mkdir(parents=True, exist_ok=True)
     return FileLock(path, timeout=max(0, timeout_sec))

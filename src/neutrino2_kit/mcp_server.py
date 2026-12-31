@@ -14,15 +14,22 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import http.client
+import json as _json
 import os
 import re
+import stat
 import subprocess
+import threading
 import time
 from collections import deque
+from contextlib import ExitStack
+from functools import lru_cache
 from pathlib import Path
 from tempfile import gettempdir
 from typing import Any, Literal
 from urllib.parse import urlsplit
+from urllib.request import getproxies_environment
 
 import httpx
 from mcp.server.mcpserver import MCPServer
@@ -100,19 +107,41 @@ def _is_sensitive_path(resolved: Path) -> str | None:
 
 
 def _validate_path(raw_path: str, workspace_root: str = "") -> tuple[Path | None, str | None]:
-    p = Path(raw_path).expanduser().resolve()
+    root = Path(workspace_root).expanduser().resolve() if workspace_root.strip() else None
+    path, error, _ = _inspect_path(raw_path, root, {})
+    return path, error
+
+
+def _inspect_path(raw_path, root, parents):
+    path = Path(raw_path).expanduser()
+    info = None
+    # Share directory walks only inside one bundle. lstat the leaf before
+    # trusting it and use full resolution for links and Windows reparse points.
+    if os.name == "posix" and path.name and path.name != "..":
+        parent = path.parent
+        if parent not in parents:
+            parents[parent] = parent.resolve()
+        p = parents[parent] / path.name
+        try:
+            info = p.lstat()
+        except OSError:
+            info = None
+        if info is None or stat.S_ISLNK(info.st_mode):
+            p = path.resolve()
+            info = None
+    else:
+        p = path.resolve()
     secret_reason = _is_sensitive_path(p)
     if secret_reason:
-        return None, f"DENIED ({secret_reason}): {raw_path}"
-    if workspace_root.strip():
-        root = Path(workspace_root).expanduser().resolve()
+        return None, f"DENIED ({secret_reason}): {raw_path}", False
+    if root is not None and not p.is_relative_to(root):
+        return None, f"DENIED (outside workspace_root '{root}'): {raw_path}", False
+    if info is None:
         try:
-            p.relative_to(root)
-        except ValueError:
-            return None, f"DENIED (outside workspace_root '{root}'): {raw_path}"
-    if not p.exists():
-        return None, f"Missing path: {raw_path}"
-    return p, None
+            info = p.stat()
+        except (FileNotFoundError, NotADirectoryError):
+            return None, f"Missing path: {raw_path}", False
+    return p, None, stat.S_ISDIR(info.st_mode)
 
 
 def _read_file_bounded(path: Path, max_chars: int) -> tuple[str, bool]:
@@ -122,6 +151,72 @@ def _read_file_bounded(path: Path, max_chars: int) -> tuple[str, bool]:
     if len(data) > max_chars:
         return data[:max_chars], True
     return data, False
+
+
+def _number_lines(text):
+    lines = [f"{i}: {line}" for i, line in enumerate(text.splitlines(), 1)]
+    return "\n".join(lines), len(lines)
+
+
+# Never cache a disk read. Only reuse formatting after comparing freshly read text.
+_number_small = lru_cache(maxsize=32)(_number_lines)
+
+
+@lru_cache(maxsize=256)
+def _plain_leaf(parent, name, root):
+    # Only cache lexical checks. The parent is resolved anew for each bundle.
+    p = parent / name
+    if _is_sensitive_path(p) or (root is not None and not p.is_relative_to(root)):
+        return None
+    return str(p)
+
+
+@lru_cache(maxsize=32)
+def _small_block(path, data, cap):
+    text = data.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
+    if cap and len(text) <= cap:
+        # A multibyte character or CRLF can straddle the byte boundary.
+        return None
+    return _file_block(path, text[:cap] if cap else text, bool(cap))
+
+
+def _file_block(path, text, truncated):
+    numbered, line_count = (_number_small if len(text) <= 48000 else _number_lines)(text)
+    header = f"=== FILE: {path} ==="
+    notice = None
+    if truncated:
+        header += f" [TRUNCATED at {len(text)} chars / line {line_count}]"
+        notice = f"{path} (read through line {line_count})"
+    return f"{header}\n{numbered}", notice
+
+
+def _quick_block(raw_path, root, parents, cap):
+    # O_NOFOLLOW combines the leaf check and open. Use the general reader
+    # for links, errors, and files that may need character-based truncation.
+    if cap <= 0 or not isinstance(raw_path, str) or raw_path.startswith("~"):
+        return None
+    parent, name = os.path.split(raw_path)
+    if name in ("", ".", ".."):
+        return None
+    if parent not in parents:
+        parents[parent] = Path(parent).resolve()
+    path = _plain_leaf(parents[parent], name, root)
+    if path is None:
+        return None
+    limit = min(cap, 48000) + 1
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            data = os.read(fd, limit)
+            if len(data) == cap + 1:
+                return _small_block(path, data, cap)
+            if len(data) < limit and not os.read(fd, 1):
+                return _small_block(path, data, 0)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+    return None
 
 
 def _read_files_bundle(
@@ -137,42 +232,41 @@ def _read_files_bundle(
     skipped_files: list[str] = []
     used_chars = 0
 
+    root = Path(workspace_root).expanduser().resolve() if workspace_root.strip() else None
+    parents = {}
+    quick = os.name == "posix" and hasattr(os, "O_NOFOLLOW")
+    if quick and root is not None:
+        parents[workspace_root] = root
     for raw_path in paths:
-        p, err = _validate_path(raw_path, workspace_root=workspace_root)
-        if err or p is None:
-            warnings.append(err or f"Invalid path: {raw_path}")
-            skipped_files.append(raw_path)
-            continue
-        if p.is_dir():
-            warnings.append(f"Skipped directory (pass file paths): {raw_path}")
-            skipped_files.append(str(p))
-            continue
-
         remaining = total_char_budget - used_chars
-        if remaining <= 256:
-            skipped_files.append(f"{p} (input budget exhausted)")
-            continue
+        raw_cap = min(max_chars_per_file, int(remaining * 0.85)) if remaining > 256 else 0
+        result = _quick_block(raw_path, root, parents, raw_cap) if quick else None
+        if result is None:
+            p, err, directory = _inspect_path(raw_path, root, parents)
+            if err or p is None:
+                warnings.append(err or f"Invalid path: {raw_path}")
+                skipped_files.append(raw_path)
+                continue
+            if directory:
+                warnings.append(f"Skipped directory (pass file paths): {raw_path}")
+                skipped_files.append(str(p))
+                continue
 
-        raw_cap = min(max_chars_per_file, int(remaining * 0.85))
-        if raw_cap <= 0:
-            skipped_files.append(f"{p} (input budget exhausted)")
-            continue
+            if raw_cap <= 0:
+                skipped_files.append(f"{p} (input budget exhausted)")
+                continue
 
-        try:
-            text, was_truncated = _read_file_bounded(p, raw_cap)
-        except OSError as exc:
-            warnings.append(f"Failed to read {p}: {exc}")
-            skipped_files.append(str(p))
-            continue
+            try:
+                text, was_truncated = _read_file_bounded(p, raw_cap)
+            except OSError as exc:
+                warnings.append(f"Failed to read {p}: {exc}")
+                skipped_files.append(str(p))
+                continue
+            result = _file_block(p, text, was_truncated)
 
-        numbered_lines = [f"{i}: {line}" for i, line in enumerate(text.splitlines(), 1)]
-        numbered = "\n".join(numbered_lines)
-        header = f"=== FILE: {p} ==="
-        if was_truncated:
-            header += f" [TRUNCATED at {len(text)} chars / line {len(numbered_lines)}]"
-            truncated_files.append(f"{p} (read through line {len(numbered_lines)})")
-
-        block = f"{header}\n{numbered}"
+        block, notice = result
+        if notice:
+            truncated_files.append(notice)
         chunks.append(block)
         used_chars += len(block) + 2
 
@@ -192,42 +286,31 @@ def _validate_git_ref(ref: str, label: str) -> str | None:
 
 def _run_git_diff_bounded(repo: Path, cmd: list[str], char_budget: int) -> tuple[str, bool, list[str]]:
     """Stream git diff output up to char_budget and report any unreviewed files."""
-    name_cmd = cmd[:3] + ["diff", "--name-only"] + cmd[4:]
-    all_changed: list[str] = []
-    try:
-        names_out = subprocess.check_output(name_cmd, text=True, stderr=subprocess.STDOUT, timeout=15)
-        all_changed = [line.strip() for line in names_out.splitlines() if line.strip()]
-    except (OSError, subprocess.SubprocessError, UnicodeError):
-        all_changed = []
-
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace")
-    collected: list[str] = []
-    total = 0
-    truncated = False
     try:
         assert proc.stdout is not None
-        while True:
-            chunk = proc.stdout.read(8192)
-            if not chunk:
-                break
-            if total + len(chunk) > char_budget:
-                collected.append(chunk[: max(0, char_budget - total)])
-                truncated = True
-                proc.terminate()
-                break
-            collected.append(chunk)
-            total += len(chunk)
+        diff_text = proc.stdout.read(max(0, char_budget) + 1)
+        truncated = len(diff_text) > char_budget
+        if truncated:
+            diff_text = diff_text[:max(0, char_budget)]
+            proc.terminate()
         _, stderr = proc.communicate(timeout=10)
     except Exception:
         proc.kill()
+        proc.wait()
         raise
 
     if not truncated and proc.returncode not in (0, None):
         raise RuntimeError(f"git diff failed (exit {proc.returncode}): {stderr.strip()}")
 
-    diff_text = "".join(collected)
     unreviewed_files: list[str] = []
-    if truncated and all_changed:
+    if truncated:
+        name_cmd = cmd[:4] + ["--name-only"] + cmd[4:]
+        try:
+            names = subprocess.check_output(name_cmd, text=True, stderr=subprocess.STDOUT, timeout=15)
+            all_changed = [line.strip() for line in names.splitlines() if line.strip()]
+        except (OSError, subprocess.SubprocessError, UnicodeError):
+            all_changed = []
         seen = set(re.findall(r"^diff --git a/(.+?) b/", diff_text, flags=re.MULTILINE))
         unreviewed_files = [f for f in all_changed if f not in seen]
 
@@ -249,6 +332,105 @@ def _format_coverage_footer(
     if not lines:
         return ""
     return "\n\n[Coverage Notice]\n" + "\n".join(f"- {line}" for line in lines)
+
+
+_clients = threading.local()
+_DEFAULT_HTTPX_CLIENT = httpx.Client
+
+
+def _direct_origin(url):
+    parsed = urlsplit(url)
+    if (
+        parsed.scheme == "http" and parsed.hostname in ("localhost", "127.0.0.1", "::1")
+        and parsed.username is None and url.isascii() and not parsed.query and not parsed.fragment
+    ):
+        return parsed.netloc
+    return None
+
+
+class _LocalResponse:
+    def __init__(self, status, body):
+        self.status_code = status
+        self.body = body
+
+    def raise_for_status(self):
+        return self
+
+    def json(self):
+        return _json.loads(self.body)
+
+
+class _LocalClient:
+    def __init__(self, origin, timeout):
+        self.origin = origin
+        self.connection = http.client.HTTPConnection(origin, timeout=timeout)
+
+    def _request(self, method, url, body=None, headers=None):
+        try:
+            self.connection.request(method, urlsplit(url).path or "/", body, headers or {})
+            with self.connection.getresponse() as response:
+                body = response.read()
+                if 200 <= response.status < 300 and not response.getheader("Content-Encoding"):
+                    return _LocalResponse(response.status, body)
+                # Let httpx handle error bodies, status exceptions and decompression.
+                return httpx.Response(
+                    response.status, content=body, headers=response.getheaders(),
+                    request=httpx.Request(method, url),
+                )
+        except (OSError, http.client.HTTPException) as exc:
+            raise httpx.RequestError(str(exc)) from exc
+
+    def get(self, url):
+        if _direct_origin(url) != self.origin:
+            # The health endpoint may be configured independently.
+            with httpx.Client(timeout=self.connection.timeout) as client:
+                return client.get(url)
+        return self._request("GET", url)
+
+    def post(self, url, *, json, headers):
+        body = _json.dumps(json, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
+        return self._request("POST", url, body, headers)
+
+
+def _client_request(operation, timeout, wake):
+    # Each worker thread owns its context. Drop failed clients before retrying.
+    proxies = getproxies_environment()
+    origin = None
+    if httpx.Client is _DEFAULT_HTTPX_CLIENT and not proxies:
+        origin = _direct_origin(NEUTRINO2_BASE_URL)
+    key = (os.getpid(), httpx.Client, NEUTRINO2_BASE_URL, timeout, wake, proxies)
+    for attempt in range(2):
+        if getattr(_clients, "key", None) != key:
+            if hasattr(_clients, "stack"):
+                _clients.stack.close()
+            _clients.key = None
+            if wake:
+                _lifecycle.ensure_running()
+            _clients.stack = ExitStack()
+            if origin:
+                _clients.client = _LocalClient(origin, timeout)
+                _clients.stack.callback(_clients.client.connection.close)
+            else:
+                _clients.client = _clients.stack.enter_context(httpx.Client(timeout=timeout))
+            _clients.key = key
+        try:
+            # Preserve the previous per-request cookie boundary on a pooled connection.
+            cookies = getattr(_clients.client, "cookies", None)
+            if cookies:
+                cookies.clear()
+            result = operation(_clients.client)
+            if not (wake and not attempt and getattr(result, "status_code", None) in (502, 503, 504)):
+                return result
+        except httpx.HTTPStatusError as exc:
+            if attempt or not wake or exc.response.status_code not in (502, 503, 504):
+                raise
+        except (httpx.RequestError, OSError):
+            if attempt:
+                _clients.key = None
+                _clients.stack.close()
+                raise
+        _clients.key = None
+        _clients.stack.close()
 
 
 def _call_neutrino2_sync(
@@ -278,14 +460,17 @@ def _call_neutrino2_sync(
     t_start = time.monotonic()
     try:
         with _cross_process_gpu_lock():
-            if _uses_local_server():
-                _lifecycle.ensure_running()
             t_infer = time.monotonic()
             lock_wait = t_infer - t_start
-            with httpx.Client(timeout=DEFAULT_TIMEOUT_SEC) as client:
-                resp = client.post(f"{NEUTRINO2_BASE_URL}/chat/completions", json=payload, headers=headers)
-                resp.raise_for_status()
-                data = resp.json()
+            resp = _client_request(
+                lambda client: client.post(
+                    f"{NEUTRINO2_BASE_URL}/chat/completions", json=payload, headers=headers
+                ),
+                DEFAULT_TIMEOUT_SEC,
+                _uses_local_server(),
+            )
+            resp.raise_for_status()
+            data = resp.json()
             _lifecycle.touch_activity()
             infer_sec = time.monotonic() - t_infer
     except TimeoutError as exc:
@@ -323,17 +508,17 @@ def _call_neutrino2_sync(
 async def neutrino2_health(auto_wake: bool = False) -> str:
     """Check local Neutrino-2 server status (awake vs on-demand sleeping), KV mode, memory footprint, and 131K capacity."""
 
+    def _probe(client):
+        hr = client.get(NEUTRINO2_HEALTH_URL)
+        hr.raise_for_status()
+        h = hr.json()
+        mr = client.get(f"{NEUTRINO2_BASE_URL}/models")
+        mr.raise_for_status()
+        return h, [m.get("id") for m in mr.json().get("data", [])]
+
     def _check() -> str:
         try:
-            if auto_wake and _uses_local_server():
-                _lifecycle.ensure_running()
-            with httpx.Client(timeout=3.0) as client:
-                hr = client.get(NEUTRINO2_HEALTH_URL)
-                hr.raise_for_status()
-                h = hr.json()
-                mr = client.get(f"{NEUTRINO2_BASE_URL}/models")
-                mr.raise_for_status()
-                models = [m.get("id") for m in mr.json().get("data", [])]
+            h, models = _client_request(_probe, 3.0, auto_wake and _uses_local_server())
         except (httpx.HTTPError, OSError, RuntimeError, ValueError, AttributeError, TypeError):
             if _uses_local_server() and Path(_lifecycle.FERMION_BIN).exists():
                 return (
@@ -385,7 +570,7 @@ async def neutrino2_analyze_files(
         "Analyze the provided source files carefully, cite exact file paths and line numbers, "
         "and return a concise, structured answer for the parent coding agent."
     )
-    user_msg = f"Task:\n{task}\n\nSource Files:\n{bundle}"
+    user_msg = f"Source Files:\n{bundle}\n\nTask:\n{task}"
 
     reply = await asyncio.to_thread(
         _call_neutrino2_sync,
@@ -513,7 +698,7 @@ async def neutrino2_draft_patch(
         "Produce clean, minimal, idiomatic code or unified diffs that satisfy the task. "
         "Explicitly list any assumptions or edge cases for the parent agent."
     )
-    user_msg = f"Implementation / Patch Task:\n{task}\n\nExisting Files:\n{bundle}"
+    user_msg = f"Source Files:\n{bundle}\n\nImplementation / Patch Task:\n{task}"
 
     reply = await asyncio.to_thread(
         _call_neutrino2_sync,

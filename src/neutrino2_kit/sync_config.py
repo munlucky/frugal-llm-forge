@@ -3,7 +3,9 @@
 import argparse
 import json
 import os
+import stat
 import tomllib
+from functools import lru_cache
 from pathlib import Path
 
 import tomlkit
@@ -19,15 +21,30 @@ def primary_home():
 
 
 def isolated_home():
+    return _destination(primary_home(), Path.home().resolve())
+
+
+def _destination(src, home):
     dst = Path(os.getenv("NEUTRINO2_CODEX_HOME", "~/.fermion/codex-home")).expanduser().resolve()
-    src = primary_home()
-    if dst == Path.home().resolve() or dst.is_relative_to(src) or src.is_relative_to(dst):
+    return _check_destination(src, home, dst)
+
+
+def _check_destination(src, home, dst):
+    if dst == home or dst.is_relative_to(src) or src.is_relative_to(dst):
         raise ValueError("Choose a separate NEUTRINO2_CODEX_HOME outside the primary Codex home")
     return dst
 
 
 def local_config():
-    base = f"http://127.0.0.1:{int(os.getenv('NEUTRINO2_PROXY_PORT', '8001'))}/v1"
+    return _local_config(Path.home().resolve(), _port())
+
+
+def _port():
+    return int(os.getenv("NEUTRINO2_PROXY_PORT", "8001"))
+
+
+def _local_config(home, port):
+    base = f"http://127.0.0.1:{port}/v1"
     model = {
         "model": "neutrino-2",
         "model_provider": "neutrino2_local",
@@ -58,60 +75,186 @@ def local_config():
                 "stream_max_retries": 0,
             }
         },
-        "projects": {str(Path.home().resolve()): {"trust_level": "untrusted"}},
+        "projects": {str(home): {"trust_level": "untrusted"}},
     }
 
 
-def sync_config(force=False, include_mcp=False):
-    src, dst = primary_home(), isolated_home()
-    cfg = src / "config.toml"
-    data = tomllib.loads(cfg.read_text(encoding="utf-8")) if cfg.exists() else {}
-    result = local_config()
+@lru_cache(maxsize=1)
+def _parse(text):
+    data = tomllib.loads(text)
+    checks = {}
+    for name, server in data.get("mcp_servers", {}).items():
+        if isinstance(server, dict):
+            paths = (server.get("command"), server.get("cwd"), *server.get("args", []))
+            checks[name] = tuple(
+                p for p in paths if isinstance(p, str) and (p.startswith("~") or os.path.isabs(p))
+            )
+    return data, checks
+
+
+def _missing(path):
+    if os.name == "posix" and path.startswith("/") and not path.endswith(("/", "/.")):
+        return not os.path.exists(path)
+    expanded = Path(path).expanduser()
+    return expanded.is_absolute() and not expanded.exists()
+
+
+def _is_home(path, home, home_stat):
+    # Follow aliases afresh. Only exceptional or ambiguous paths need a full walk.
+    expanded = os.path.expanduser(path) if path.startswith("~") else path or "."
+    try:
+        return os.path.samestat(os.stat(expanded), home_stat)
+    except (FileNotFoundError, NotADirectoryError):
+        if ".." not in expanded and not expanded.startswith("~"):
+            return False
+    except OSError:
+        pass
+    return Path(path).expanduser().resolve() == home
+
+
+@lru_cache(maxsize=1)
+def _render(text, src, dst, home, port, servers, aliases):
+    data, _ = _parse(text)
+    result = _local_config(home, port)
     result.update({k: data[k] for k in INHERIT if k in data})
     result["features"]["hooks"] = bool(data.get("features", {}).get("hooks", True))
-    excluded = {"neutrino2-worker", "node_repl", "computer-use"}
-    excluded.update(x.strip() for x in os.getenv("NEUTRINO2_CODEX_EXCLUDED_MCPS", "").split(","))
-    servers = {}
-    for name, server in data.get("mcp_servers", {}).items():
-        if name in excluded or not isinstance(server, dict):
-            continue
-        paths = [server.get("command"), server.get("cwd"), *server.get("args", [])]
-        if any(
-            isinstance(p, str) and Path(p).expanduser().is_absolute() and not Path(p).expanduser().exists()
-            for p in paths
-        ):
-            continue
-        servers[name] = server
     if servers:
-        result["mcp_servers"] = servers
+        result["mcp_servers"] = {name: data["mcp_servers"][name] for name in servers}
     for path, project in data.get("projects", {}).items():
         if isinstance(project, dict):
-            result["projects"][path] = (
-                {"trust_level": "untrusted"}
-                if Path(path).expanduser().resolve() == Path.home().resolve()
-                else project
-            )
+            result["projects"][path] = {"trust_level": "untrusted"} if path in aliases else project
     hooks = data.get("hooks", {}).get("state", {})
     if hooks:
+        old, new = str(Path(src) / "hooks.json"), str(Path(dst) / "hooks.json")
         result["hooks"] = {
             "state": {
-                k.replace(str(src / "hooks.json"), str(dst / "hooks.json")): v for k, v in hooks.items()
+                k.replace(old, new): v for k, v in hooks.items()
             }
         }
-    text = tomlkit.dumps(result)
-    dst.mkdir(parents=True, exist_ok=True)
+    return tomlkit.dumps(result), len(result["projects"]) - 1
+
+
+@lru_cache(maxsize=1)
+def _shared_prefix(src, home, dst):
+    paths = (src, home, dst)
+    if not all(p.startswith("/") and not p.startswith("//") and ".." not in p.split("/") for p in paths):
+        return None
+    prefix = Path(os.path.commonpath(paths))
+    if prefix == Path("/"):
+        return None
+    return prefix, tuple(Path(p).relative_to(prefix).parts for p in paths)
+
+
+def _sync_paths():
+    # Cache only the spelling of the common prefix. Resolve it and check
+    # every remaining component for newly introduced links on each call.
+    if os.name == "posix":
+        paths = (
+            os.path.expanduser(os.getenv("PRIMARY_CODEX_HOME", "~/.codex")),
+            os.path.expanduser("~"),
+            os.path.expanduser(os.getenv("NEUTRINO2_CODEX_HOME", "~/.fermion/codex-home")),
+        )
+        plan = _shared_prefix(*paths)
+        if plan:
+            prefix, tails = plan
+            base = str(prefix.resolve())
+            resolved = []
+            for path, parts in zip(paths, tails):
+                current = base
+                for part in parts:
+                    current = os.path.join(current, part)
+                    if os.path.islink(current):
+                        current = str(Path(path).resolve())
+                        break
+                resolved.append(current)
+            return _checked_paths(*resolved)
+    src, home = primary_home(), Path.home().resolve()
+    return src, home, _destination(src, home)
+
+
+@lru_cache(maxsize=1)
+def _checked_paths(src, home, dst):
+    src, home, dst = Path(src), Path(home), Path(dst)
+    return src, home, _check_destination(src, home, dst)
+
+
+_last_config = None
+
+
+def _config_key(path, text):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if stat.S_ISREG(info.st_mode):
+        return (path, text, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    return None
+
+
+def _sync_file(path, text):
+    # Only the generated output can skip a read. Never follow a replacement link.
+    global _last_config
+    key = _config_key(path, text)
+    if key is not None and key == _last_config:
+        return False
+    changed = replace_file(path, text)
+    _last_config = _config_key(path, text) if changed else key
+    return changed
+
+
+@lru_cache(maxsize=1)
+def _files(src, dst):
+    return (
+        str(src / "config.toml"), dst / "config.toml", dst / "neutrino2-local.config.toml",
+        [(name, str(src / name), str(dst / name)) for name in LINKS],
+    )
+
+
+def sync_config(force=False, include_mcp=False):
+    src, home, dst = _sync_paths()
+    config, output, profile_path, links = _files(src, dst)
+    try:
+        with open(config, encoding="utf-8") as f:
+            original = f.read()
+    except FileNotFoundError:
+        original = ""
+    data, checks = _parse(original)
+    excluded = {"neutrino2-worker", "node_repl", "computer-use"}
+    excluded.update(x.strip() for x in os.getenv("NEUTRINO2_CODEX_EXCLUDED_MCPS", "").split(","))
+    servers = tuple(
+        name for name, paths in checks.items()
+        if name not in excluded and not any(map(_missing, paths))
+    )
+    projects = data.get("projects", {})
+    aliases = frozenset()
+    if projects:
+        try:
+            home_stat = home.stat()
+        except OSError:
+            aliases = frozenset(k for k in projects if Path(k).expanduser().resolve() == home)
+        else:
+            home_name = str(home)
+            aliases = frozenset(k for k in projects if k == home_name or _is_home(k, home, home_stat))
+    text, trusted_count = _render(original, str(src), str(dst), str(home), _port(), servers, aliases)
+    if not dst.is_dir():
+        dst.mkdir(parents=True, exist_ok=True)
     linked = []
-    for name in LINKS:
-        source, target = src / name, dst / name
-        if not source.exists():
+    for name, source, target in links:
+        if not os.path.exists(source):
             continue
-        if not target.is_symlink() or target.resolve() != source.resolve():
+        try:
+            link = os.readlink(target)
+            # Windows readlink can return the substitution path with a device prefix.
+            direct = link == source or (os.name == "nt" and Path(target).resolve() == Path(source).resolve())
+        except OSError:
+            direct = False
+        if not direct:
+            source, target = Path(source), Path(target)
             if target.exists() or target.is_symlink():
                 target.rename(backup_path(target))
             target.symlink_to(source, target_is_directory=source.is_dir())
         linked.append(name)
-    changed = replace_file(dst / "config.toml", text)
-    profile_path = dst / "neutrino2-local.config.toml"
+    changed = _sync_file(output, text)
     if not profile_path.exists():
         profile_cfg = {
             "model": "neutrino-2",
@@ -125,7 +268,7 @@ def sync_config(force=False, include_mcp=False):
         "linked": linked,
         "synced_mcps": list(servers),
         "inherited_scalars": [k for k in INHERIT if k in data],
-        "trusted_projects": len(result["projects"]) - 1,
+        "trusted_projects": trusted_count,
     }
 
 
