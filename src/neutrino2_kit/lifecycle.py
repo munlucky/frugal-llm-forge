@@ -58,9 +58,23 @@ def get_health(timeout: float = 1.5) -> dict | None:
     return None
 
 
+def fermion_entry() -> list[str]:
+    """Return the command for Fermion, through pinned_serve if its interpreter is known."""
+    try:
+        with open(FERMION_BIN, "rb") as script:
+            first = script.readline(4096)
+    except OSError:
+        return [FERMION_BIN]
+    python = os.fsdecode(first[2:].strip()) if first.startswith(b"#!") else ""
+    # Only a plain interpreter path. An env or sh wrapper says nothing about the environment.
+    if os.path.basename(python).startswith("python") and os.path.isabs(python) and os.access(python, os.X_OK):
+        return [python, str(Path(__file__).with_name("pinned_serve.py"))]
+    return [FERMION_BIN]
+
+
 def serve_command() -> list[str]:
     return [
-        FERMION_BIN,
+        *fermion_entry(),
         "serve",
         "neutrino-2",
         "--host",

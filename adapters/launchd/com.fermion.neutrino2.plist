@@ -13,7 +13,7 @@
 	</dict>
 	<key>ProgramArguments</key>
 	<array>
-		<string>__HOME__/.local/bin/fermion</string>
+__FERMION__
 		<string>serve</string>
 		<string>neutrino-2</string>
 		<string>--host</string>

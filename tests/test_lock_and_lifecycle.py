@@ -54,7 +54,7 @@ def test_health(monkeypatch, data, ok):
 
 
 def test_command():
-    assert life.serve_command()[1:] == [
+    assert life.serve_command()[len(life.fermion_entry()):] == [
         "serve",
         "neutrino-2",
         "--host",

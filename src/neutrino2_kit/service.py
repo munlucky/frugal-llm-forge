@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 from xml.sax.saxutils import escape
 
+from . import lifecycle
 from .files import ADAPTERS, replace_file
 
 LABEL = "com.fermion.neutrino2"
@@ -15,7 +16,8 @@ ACTIONS = ("print", "install", "uninstall", "start", "stop", "restart", "reload"
 
 def render():
     template = (ADAPTERS / "launchd" / (LABEL + ".plist")).read_text(encoding="utf-8")
-    text = template.replace("__HOME__", escape(str(Path.home())))
+    entry = "\n".join(f"\t\t<string>{escape(part)}</string>" for part in lifecycle.fermion_entry())
+    text = template.replace("__HOME__", escape(str(Path.home()))).replace("__FERMION__", entry)
     plistlib.loads(text.encode())
     return text
 

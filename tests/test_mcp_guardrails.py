@@ -62,6 +62,9 @@ def test_request(monkeypatch, tmp_path):
     payload = post.call_args.kwargs["json"]
     assert payload["max_tokens"] == 16384
     assert payload["temperature"] == 0 and payload["reasoning_effort"] == "low"
+    assert payload["thinking_budget"] == worker.LOW_THINKING_TOKENS
+    worker._call_neutrino2_sync([], reasoning_effort="medium")
+    assert "thinking_budget" not in post.call_args.kwargs["json"]
 
 
 def test_session_history(monkeypatch):
