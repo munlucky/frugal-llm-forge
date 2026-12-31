@@ -1,0 +1,21 @@
+# Runtime state, SQLite DBs, logs, sessions, and auto-generated local Codex config
+codex-home/
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+
+# OS & editor files
+.DS_Store
+*.swp
+*.swo
+*~
+
+# Logs, backups, secrets
+*.log
+*.bak
+*.bak-*
+.env
+.env.*

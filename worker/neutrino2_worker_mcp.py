@@ -1,0 +1,593 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = [
+#   "mcp>=2.0.0",
+#   "httpx>=0.27.0",
+# ]
+# ///
+"""
+Local Neutrino-2 (26.4B, 131K Fermion-KV) Coding Worker MCP Server.
+
+Shared stdio MCP worker for Codex, Claude Code, and Antigravity (AGY) so paid
+subscription sessions can stay on their frontier models while offloading
+read-only file analysis, git-diff review, patch drafting, and long-context Q&A
+to local Neutrino-2:
+- Read-only file & git-diff tools with bounded streaming reads and [Coverage Notice].
+- Structured git-diff modes (no arbitrary git flag injection) and sensitive-file guardrails.
+- Cross-process fcntl file lock (/tmp/neutrino2_worker.lock) paired with single-slot Metal serving.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import errno
+import fcntl
+import os
+import re
+import subprocess
+import sys
+import time
+from collections import deque
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, Literal
+
+import httpx
+from mcp.server.mcpserver import MCPServer
+
+_FERMION_DIR = str(Path(__file__).resolve().parent)
+if _FERMION_DIR not in sys.path:
+    sys.path.insert(0, _FERMION_DIR)
+import neutrino2_lifecycle as _lifecycle
+
+NEUTRINO2_BASE_URL = os.environ.get("NEUTRINO2_BASE_URL", "http://127.0.0.1:8000/v1").rstrip("/")
+NEUTRINO2_HEALTH_URL = os.environ.get(
+    "NEUTRINO2_HEALTH_URL",
+    NEUTRINO2_BASE_URL[:-3] + "/health" if NEUTRINO2_BASE_URL.endswith("/v1") else NEUTRINO2_BASE_URL + "/health",
+)
+NEUTRINO2_MODEL = os.environ.get("NEUTRINO2_MODEL", "neutrino-2")
+NEUTRINO2_API_KEY = os.environ.get("NEUTRINO2_API_KEY", "fermion-local")
+LOCK_PATH = Path(os.environ.get("NEUTRINO2_LOCK_PATH", "/tmp/neutrino2_worker.lock"))
+LOCK_TIMEOUT_SEC = float(os.environ.get("NEUTRINO2_LOCK_TIMEOUT_SEC", "120"))
+DEFAULT_TIMEOUT_SEC = float(os.environ.get("NEUTRINO2_TIMEOUT_SEC", "240"))
+MAX_CONTEXT_TOKENS = int(os.environ.get("NEUTRINO2_MAX_CONTEXT_TOKENS", "131072"))
+CHARS_PER_TOKEN_EST = 3.0  # Conservative estimate (code + line numbers + CJK)
+
+_SAFE_GIT_REF_RE = re.compile(r"^[A-Za-z0-9._/@^~-]+$")
+_BLOCKED_DIR_NAMES = {".ssh", ".aws", ".gnupg", ".kube"}
+_BLOCKED_FILE_PATTERNS = (
+    re.compile(r"^\.env($|\.)", re.IGNORECASE),
+    re.compile(r"(^|[._-])(id_rsa|id_ed25519|id_ecdsa|id_dsa)($|\.)", re.IGNORECASE),
+    re.compile(r"\.(pem|key|p12|pfx|jks)$", re.IGNORECASE),
+    re.compile(r"(credentials|secrets?)\.(json|ya?ml|toml|ini|txt)$", re.IGNORECASE),
+)
+
+mcp = MCPServer("neutrino2-worker")
+
+# In-process multi-turn session history (keyed by session_id; scoped to this stdio process only)
+_SESSIONS: dict[str, deque[dict[str, str]]] = {}
+_MAX_SESSION_TURNS = 12
+
+
+@contextmanager
+def _cross_process_gpu_lock(timeout_sec: float = LOCK_TIMEOUT_SEC):
+    """Serialize worker requests across processes with a bounded wait timeout."""
+    LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + max(1.0, timeout_sec)
+    with open(LOCK_PATH, "w") as lock_file:
+        while True:
+            try:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as exc:
+                if exc.errno not in (errno.EACCES, errno.EAGAIN):
+                    raise
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(
+                        f"Timed out waiting {timeout_sec:.0f}s for local Neutrino-2 Metal lock ({LOCK_PATH}). "
+                        "Another client is currently running inference."
+                    )
+                time.sleep(0.2)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+def _normalize_reasoning_effort(effort: str) -> str:
+    val = (effort or "low").strip().lower()
+    if val in {"off", "none", "false"}:
+        return "none"
+    if val in {"low", "medium", "high", "xhigh"}:
+        return val
+    return "low"
+
+
+def _compute_input_char_budget(max_tokens: int, extra_reserved_chars: int = 4000) -> int:
+    """Derive safe input character budget from MAX_CONTEXT_TOKENS minus output & prompt overhead."""
+    clamped_out = max(64, min(int(max_tokens), 16384))
+    available_tokens = max(4096, MAX_CONTEXT_TOKENS - clamped_out - 2048)
+    budget = int(available_tokens * CHARS_PER_TOKEN_EST) - extra_reserved_chars
+    return max(4000, budget)
+
+
+def _is_sensitive_path(resolved: Path) -> str | None:
+    """Return a reason string if the path points to obvious credentials/secrets."""
+    for part in resolved.parts:
+        if part in _BLOCKED_DIR_NAMES:
+            return f"Blocked sensitive directory '{part}'"
+    name = resolved.name
+    for pat in _BLOCKED_FILE_PATTERNS:
+        if pat.search(name):
+            return f"Blocked sensitive filename '{name}'"
+    return None
+
+
+def _validate_path(raw_path: str, workspace_root: str = "") -> tuple[Path | None, str | None]:
+    p = Path(raw_path).expanduser().resolve()
+    secret_reason = _is_sensitive_path(p)
+    if secret_reason:
+        return None, f"DENIED ({secret_reason}): {raw_path}"
+    if workspace_root.strip():
+        root = Path(workspace_root).expanduser().resolve()
+        try:
+            p.relative_to(root)
+        except ValueError:
+            return None, f"DENIED (outside workspace_root '{root}'): {raw_path}"
+    if not p.exists():
+        return None, f"Missing path: {raw_path}"
+    return p, None
+
+
+def _read_file_bounded(path: Path, max_chars: int) -> tuple[str, bool]:
+    """Read at most max_chars characters from disk without loading huge files into RAM."""
+    with open(path, "r", encoding="utf-8", errors="replace") as f:
+        data = f.read(max_chars + 1)
+    if len(data) > max_chars:
+        return data[:max_chars], True
+    return data, False
+
+
+def _read_files_bundle(
+    paths: list[str],
+    max_chars_per_file: int,
+    total_char_budget: int,
+    workspace_root: str = "",
+) -> tuple[str, list[str], list[str], list[str]]:
+    """Read local files with streaming size caps and track truncated/skipped coverage."""
+    chunks: list[str] = []
+    warnings: list[str] = []
+    truncated_files: list[str] = []
+    skipped_files: list[str] = []
+    used_chars = 0
+
+    for raw_path in paths:
+        p, err = _validate_path(raw_path, workspace_root=workspace_root)
+        if err or p is None:
+            warnings.append(err or f"Invalid path: {raw_path}")
+            skipped_files.append(raw_path)
+            continue
+        if p.is_dir():
+            warnings.append(f"Skipped directory (pass file paths): {raw_path}")
+            skipped_files.append(str(p))
+            continue
+
+        remaining = total_char_budget - used_chars
+        if remaining <= 256:
+            skipped_files.append(f"{p} (input budget exhausted)")
+            continue
+
+        raw_cap = min(max_chars_per_file, int(remaining * 0.85))
+        if raw_cap <= 0:
+            skipped_files.append(f"{p} (input budget exhausted)")
+            continue
+
+        try:
+            text, was_truncated = _read_file_bounded(p, raw_cap)
+        except Exception as exc:
+            warnings.append(f"Failed to read {p}: {exc}")
+            skipped_files.append(str(p))
+            continue
+
+        numbered_lines = [f"{i}: {line}" for i, line in enumerate(text.splitlines(), 1)]
+        numbered = "\n".join(numbered_lines)
+        header = f"=== FILE: {p} ==="
+        if was_truncated:
+            header += f" [TRUNCATED at {len(text)} chars / line {len(numbered_lines)}]"
+            truncated_files.append(f"{p} (read through line {len(numbered_lines)})")
+
+        block = f"{header}\n{numbered}"
+        chunks.append(block)
+        used_chars += len(block) + 2
+
+    return "\n\n".join(chunks), warnings, truncated_files, skipped_files
+
+
+def _validate_git_ref(ref: str, label: str) -> str | None:
+    cleaned = ref.strip()
+    if not cleaned:
+        return f"{label} cannot be empty."
+    if cleaned.startswith("-"):
+        return f"Invalid {label} '{cleaned}': refs cannot start with '-'."
+    if not _SAFE_GIT_REF_RE.match(cleaned):
+        return f"Invalid {label} '{cleaned}': contains disallowed characters."
+    return None
+
+
+def _run_git_diff_bounded(repo: Path, cmd: list[str], char_budget: int) -> tuple[str, bool, list[str]]:
+    """Stream git diff output up to char_budget and report any unreviewed files."""
+    name_cmd = cmd[:3] + ["diff", "--name-only"] + cmd[4:]
+    all_changed: list[str] = []
+    try:
+        names_out = subprocess.check_output(name_cmd, text=True, stderr=subprocess.STDOUT, timeout=15)
+        all_changed = [line.strip() for line in names_out.splitlines() if line.strip()]
+    except Exception:
+        pass
+
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace")
+    collected: list[str] = []
+    total = 0
+    truncated = False
+    try:
+        assert proc.stdout is not None
+        while True:
+            chunk = proc.stdout.read(8192)
+            if not chunk:
+                break
+            if total + len(chunk) > char_budget:
+                collected.append(chunk[: max(0, char_budget - total)])
+                truncated = True
+                proc.terminate()
+                break
+            collected.append(chunk)
+            total += len(chunk)
+        _, stderr = proc.communicate(timeout=10)
+    except Exception:
+        proc.kill()
+        raise
+
+    if not truncated and proc.returncode not in (0, None):
+        raise RuntimeError(f"git diff failed (exit {proc.returncode}): {stderr.strip()}")
+
+    diff_text = "".join(collected)
+    unreviewed_files: list[str] = []
+    if truncated and all_changed:
+        seen = set(re.findall(r"^diff --git a/(.+?) b/", diff_text, flags=re.MULTILINE))
+        unreviewed_files = [f for f in all_changed if f not in seen]
+
+    return diff_text, truncated, unreviewed_files
+
+
+def _format_coverage_footer(
+    truncated_items: list[str],
+    skipped_items: list[str],
+    warnings: list[str],
+) -> str:
+    lines: list[str] = []
+    if truncated_items:
+        lines.append("Truncated (partially reviewed): " + "; ".join(truncated_items))
+    if skipped_items:
+        lines.append("Unreviewed / Skipped: " + "; ".join(skipped_items))
+    if warnings:
+        lines.append("Warnings: " + "; ".join(warnings))
+    if not lines:
+        return ""
+    return "\n\n[Coverage Notice]\n" + "\n".join(f"- {line}" for line in lines)
+
+
+def _call_neutrino2_sync(
+    messages: list[dict[str, str]],
+    reasoning_effort: str = "low",
+    max_tokens: int = 2048,
+    temperature: float | None = None,
+) -> str:
+    effort = _normalize_reasoning_effort(reasoning_effort)
+    temp = temperature if temperature is not None else 0.0
+
+    payload: dict[str, Any] = {
+        "model": NEUTRINO2_MODEL,
+        "messages": messages,
+        "max_tokens": max(64, min(int(max_tokens), 16384)),
+        "temperature": temp,
+        "reasoning_effort": effort,
+    }
+    if temp > 0:
+        payload["top_p"] = 0.95
+
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {NEUTRINO2_API_KEY}",
+    }
+
+    t_start = time.monotonic()
+    try:
+        with _cross_process_gpu_lock():
+            if NEUTRINO2_BASE_URL.startswith(("http://127.0.0.1:8000", "http://localhost:8000")):
+                _lifecycle.ensure_running()
+            t_infer = time.monotonic()
+            lock_wait = t_infer - t_start
+            with httpx.Client(timeout=DEFAULT_TIMEOUT_SEC) as client:
+                resp = client.post(f"{NEUTRINO2_BASE_URL}/chat/completions", json=payload, headers=headers)
+                resp.raise_for_status()
+                data = resp.json()
+            _lifecycle.touch_activity()
+            infer_sec = time.monotonic() - t_infer
+    except TimeoutError as exc:
+        return f"ERROR: {exc}"
+    except RuntimeError as exc:
+        return f"ERROR: Failed to auto-start local Neutrino-2: {exc}"
+    except httpx.HTTPStatusError as exc:
+        body = (exc.response.text or "")[:500]
+        return f"ERROR: Backend HTTP {exc.response.status_code} at {NEUTRINO2_BASE_URL}: {body}"
+    except httpx.HTTPError as exc:
+        return f"ERROR: Backend request failed at {NEUTRINO2_BASE_URL}: {exc}"
+
+    choice = data["choices"][0]["message"]
+    content = (choice.get("content") or "").strip()
+    usage = data.get("usage") or {}
+    in_tok = usage.get("prompt_tokens", "?")
+    out_tok = usage.get("completion_tokens", "?")
+    cached_tok = (usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0)
+    reason_tok = (usage.get("completion_tokens_details") or {}).get("reasoning_tokens", 0)
+    tok_s = (
+        f"{out_tok / infer_sec:.1f} tok/s"
+        if isinstance(out_tok, (int, float)) and infer_sec > 0
+        else f"{infer_sec:.1f}s"
+    )
+
+    return (
+        f"{content}\n\n---\n"
+        f"[neutrino2-worker | model={NEUTRINO2_MODEL} | effort={effort} | "
+        f"local_in={in_tok} (cached={cached_tok}) local_out={out_tok} (reasoning={reason_tok}) | "
+        f"{tok_s} | wait={lock_wait:.1f}s | infer={infer_sec:.1f}s]"
+    )
+
+
+@mcp.tool()
+async def neutrino2_health(auto_wake: bool = False) -> str:
+    """Check local Neutrino-2 server status (awake vs on-demand sleeping), KV mode, memory footprint, and 131K capacity."""
+    def _check() -> str:
+        try:
+            if auto_wake and NEUTRINO2_BASE_URL.startswith(("http://127.0.0.1:8000", "http://localhost:8000")):
+                _lifecycle.ensure_running()
+            with httpx.Client(timeout=3.0) as client:
+                hr = client.get(NEUTRINO2_HEALTH_URL)
+                hr.raise_for_status()
+                h = hr.json()
+                mr = client.get(f"{NEUTRINO2_BASE_URL}/models")
+                mr.raise_for_status()
+                models = [m.get("id") for m in mr.json().get("data", [])]
+        except Exception:
+            if NEUTRINO2_BASE_URL.startswith(("http://127.0.0.1:8000", "http://localhost:8000")) and Path(_lifecycle.FERMION_BIN).exists():
+                return (
+                    f"SLEEPING (ON-DEMAND READY): local Neutrino-2 is currently idle/stopped to save ~6-7 GB RAM.\n"
+                    f"It will auto-start in ~1s on the next tool call and auto-stop after {_lifecycle.IDLE_STOP_SEC // 60} min idle."
+                )
+            return f"ERROR: local Neutrino-2 backend unreachable at {NEUTRINO2_BASE_URL}"
+
+        return (
+            f"OK (AWAKE): local Neutrino-2 backend reachable at {NEUTRINO2_BASE_URL}\n"
+            f"Models: {models} (target={NEUTRINO2_MODEL})\n"
+            f"Runtime: fermion v{h.get('version')} | KV={h.get('kv_label')} ({h.get('kv_mb')} MB) | "
+            f"Spec={h.get('spec_label')}\n"
+            f"Memory: resident={h.get('resident_gb')} GB | phys_footprint={h.get('phys_footprint_gb')} GB\n"
+            f"Context: max_seq={h.get('max_seq')} (worker budget={MAX_CONTEXT_TOKENS}) | "
+            f"Default effort={h.get('effort')} | Last decode={h.get('last_decode_tok_s')} tok/s | "
+            f"Auto-stop idle: {_lifecycle.IDLE_STOP_SEC // 60} min"
+        )
+
+    return await asyncio.to_thread(_check)
+
+
+@mcp.tool()
+async def neutrino2_analyze_files(
+    paths: list[str],
+    task: str,
+    workspace_root: str = "",
+    reasoning_effort: str = "low",
+    max_chars_per_file: int = 48000,
+    max_tokens: int = 2048,
+) -> str:
+    """Read local files directly from disk (bounded read) and delegate analysis/summarization to local Neutrino-2 (131K).
+
+    Blocks obvious credential/secret paths (.ssh, .aws, .env, *.pem/*.key). If workspace_root is given,
+    all paths must resolve inside it. Reports any truncated or unreviewed files in [Coverage Notice].
+    """
+    budget = _compute_input_char_budget(max_tokens, extra_reserved_chars=len(task) + 2000)
+    bundle, warnings, truncated, skipped = _read_files_bundle(
+        paths,
+        max_chars_per_file=max_chars_per_file,
+        total_char_budget=budget,
+        workspace_root=workspace_root,
+    )
+    if not bundle:
+        return "ERROR: No readable files provided." + _format_coverage_footer(truncated, skipped, warnings)
+
+    system = (
+        "You are a fast, precise local coding worker (Neutrino-2 26.4B). "
+        "Analyze the provided source files carefully, cite exact file paths and line numbers, "
+        "and return a concise, structured answer for the parent coding agent."
+    )
+    user_msg = f"Task:\n{task}\n\nSource Files:\n{bundle}"
+
+    reply = await asyncio.to_thread(
+        _call_neutrino2_sync,
+        [{"role": "system", "content": system}, {"role": "user", "content": user_msg}],
+        reasoning_effort,
+        max_tokens,
+    )
+    return reply + _format_coverage_footer(truncated, skipped, warnings)
+
+
+@mcp.tool()
+async def neutrino2_review_diff(
+    repo_path: str,
+    mode: Literal["working_tree", "staged", "range"] = "working_tree",
+    base_ref: str = "HEAD",
+    head_ref: str = "",
+    pathspecs: list[str] | None = None,
+    focus: str = "bugs, edge cases, security, performance, and API regressions",
+    reasoning_effort: str = "medium",
+    max_tokens: int = 4096,
+) -> str:
+    """Run a read-only git diff in repo_path and have local Neutrino-2 perform a structured code review.
+
+    Structured modes prevent arbitrary git flag injection:
+    - 'working_tree': git diff HEAD (unstaged + staged changes vs HEAD)
+    - 'staged': git diff --cached
+    - 'range': git diff <base_ref>...<head_ref> (or <base_ref>..HEAD if head_ref is empty)
+    Explicitly reports truncated diff hunks and any unreviewed files in [Coverage Notice].
+    """
+    repo = Path(repo_path).expanduser().resolve()
+    if not repo.exists() or not repo.is_dir():
+        return f"ERROR: repo_path does not exist or is not a directory: {repo}"
+    secret_reason = _is_sensitive_path(repo)
+    if secret_reason:
+        return f"ERROR: DENIED ({secret_reason}): {repo}"
+
+    cmd = ["git", "-C", str(repo), "diff", "--no-color"]
+    label = mode
+    if mode == "working_tree":
+        cmd.append("HEAD")
+        label = "working_tree vs HEAD"
+    elif mode == "staged":
+        cmd.append("--cached")
+        label = "staged (--cached)"
+    elif mode == "range":
+        err = _validate_git_ref(base_ref, "base_ref")
+        if err:
+            return f"ERROR: {err}"
+        if head_ref.strip():
+            err2 = _validate_git_ref(head_ref, "head_ref")
+            if err2:
+                return f"ERROR: {err2}"
+            rev_expr = f"{base_ref.strip()}...{head_ref.strip()}"
+        else:
+            rev_expr = f"{base_ref.strip()}..HEAD"
+        cmd.append(rev_expr)
+        label = f"range ({rev_expr})"
+    else:
+        return f"ERROR: Unsupported mode '{mode}'. Use 'working_tree', 'staged', or 'range'."
+
+    clean_paths: list[str] = []
+    if pathspecs:
+        for ps in pathspecs:
+            s = ps.strip()
+            if not s or s.startswith("-"):
+                return f"ERROR: Invalid pathspec '{ps}'."
+            clean_paths.append(s)
+        cmd.append("--")
+        cmd.extend(clean_paths)
+
+    budget = _compute_input_char_budget(max_tokens, extra_reserved_chars=len(focus) + 2000)
+    try:
+        diff_text, was_truncated, unreviewed_files = await asyncio.to_thread(
+            _run_git_diff_bounded, repo, cmd, budget
+        )
+    except Exception as exc:
+        return f"ERROR running git diff: {exc}"
+
+    if not diff_text.strip():
+        return f"No diff found in {repo} for {label}."
+
+    system = (
+        "You are a senior code reviewer running locally as a worker for a parent coding agent. "
+        "Report concrete issues ordered by severity (Critical / Major / Minor) with exact file paths, "
+        "line references, and brief fix suggestions. Skip nitpicks unless relevant."
+    )
+    user_msg = f"Review focus: {focus}\n\nGit diff ({label}):\n```diff\n{diff_text}\n```"
+
+    reply = await asyncio.to_thread(
+        _call_neutrino2_sync,
+        [{"role": "system", "content": system}, {"role": "user", "content": user_msg}],
+        reasoning_effort,
+        max_tokens,
+    )
+    truncated_items = [f"git diff truncated at {len(diff_text)} chars (budget={budget})"] if was_truncated else []
+    return reply + _format_coverage_footer(truncated_items, unreviewed_files, [])
+
+
+@mcp.tool()
+async def neutrino2_draft_patch(
+    paths: list[str],
+    task: str,
+    workspace_root: str = "",
+    reasoning_effort: str = "medium",
+    max_tokens: int = 8192,
+) -> str:
+    """Read local files (bounded read) and have Neutrino-2 draft code changes or unit tests as a patch/code blocks.
+
+    Read-only: never modifies files on disk. Reports any truncated or unreviewed files in [Coverage Notice].
+    """
+    budget = _compute_input_char_budget(max_tokens, extra_reserved_chars=len(task) + 2000)
+    bundle, warnings, truncated, skipped = _read_files_bundle(
+        paths,
+        max_chars_per_file=48000,
+        total_char_budget=budget,
+        workspace_root=workspace_root,
+    )
+    if not bundle:
+        return "ERROR: No readable files provided." + _format_coverage_footer(truncated, skipped, warnings)
+
+    system = (
+        "You are a senior software engineer working as a local coding worker. "
+        "Produce clean, minimal, idiomatic code or unified diffs that satisfy the task. "
+        "Explicitly list any assumptions or edge cases for the parent agent."
+    )
+    user_msg = f"Implementation / Patch Task:\n{task}\n\nExisting Files:\n{bundle}"
+
+    reply = await asyncio.to_thread(
+        _call_neutrino2_sync,
+        [{"role": "system", "content": system}, {"role": "user", "content": user_msg}],
+        reasoning_effort,
+        max_tokens,
+    )
+    return reply + _format_coverage_footer(truncated, skipped, warnings)
+
+
+@mcp.tool()
+async def neutrino2_ask(
+    prompt: str,
+    system: str = "You are a concise, accurate local coding assistant (Neutrino-2 26.4B).",
+    session_id: str = "",
+    reasoning_effort: str = "low",
+    max_tokens: int = 2048,
+) -> str:
+    """Send a general coding/reasoning prompt to local Neutrino-2.
+
+    Note on session_id: history is stored in memory for the current stdio worker process only
+    (it does not persist across restarts or across different apps). Fermion-KV prefix caching
+    reuses matching prompt prefixes automatically.
+    """
+    messages: list[dict[str, str]] = []
+    if system:
+        messages.append({"role": "system", "content": system})
+
+    history = _SESSIONS.get(session_id) if session_id else None
+    history_chars = sum(len(m["content"]) for m in history) if history else 0
+    budget = _compute_input_char_budget(max_tokens, extra_reserved_chars=len(system) + history_chars + 1000)
+
+    truncated_items: list[str] = []
+    if len(prompt) > budget:
+        prompt = prompt[:budget]
+        truncated_items.append(f"prompt truncated to {budget} chars to fit {MAX_CONTEXT_TOKENS} context budget")
+
+    if history:
+        messages.extend(history)
+    messages.append({"role": "user", "content": prompt})
+
+    reply = await asyncio.to_thread(_call_neutrino2_sync, messages, reasoning_effort, max_tokens)
+
+    if session_id and not reply.startswith("ERROR:"):
+        if session_id not in _SESSIONS:
+            _SESSIONS[session_id] = deque(maxlen=_MAX_SESSION_TURNS * 2)
+        clean_reply = reply.rsplit("\n\n---\n[neutrino2-worker", 1)[0]
+        _SESSIONS[session_id].append({"role": "user", "content": prompt})
+        _SESSIONS[session_id].append({"role": "assistant", "content": clean_reply})
+
+    return reply + _format_coverage_footer(truncated_items, [], [])
+
+
+if __name__ == "__main__":
+    mcp.run(transport="stdio")

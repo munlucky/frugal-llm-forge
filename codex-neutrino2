@@ -1,0 +1,144 @@
+#!/bin/sh
+# Isolated Codex CLI backed ONLY by local Neutrino-2 (127.0.0.1:8000, 131K Fermion-KV).
+# Never modifies ~/.codex or your paid ChatGPT/Codex subscription config.
+set -eu
+
+SELF=$0
+if [ -L "$SELF" ]; then
+    TARGET=$(readlink "$SELF")
+    case "$TARGET" in
+        /*) SELF=$TARGET ;;
+        *)  SELF="$(dirname -- "$SELF")/$TARGET" ;;
+    esac
+fi
+ROOT=$(CDPATH= cd -- "$(dirname -- "$SELF")" && pwd -P)
+export CODEX_HOME="$ROOT/codex-home"
+CODEX_BIN=${CODEX_BIN:-codex}
+HEALTH_URL=${NEUTRINO2_HEALTH_URL:-http://127.0.0.1:8000/health}
+PROXY_PORT=${NEUTRINO2_PROXY_PORT:-8001}
+PROXY_HEALTH_URL="http://127.0.0.1:${PROXY_PORT}/_proxy_health"
+PROXY_SCRIPT="$ROOT/neutrino2-responses-proxy.py"
+PROXY_LOG="$ROOT/codex-home/responses-proxy.log"
+LAUNCHD_LABEL="com.fermion.neutrino2"
+PLIST_PATH="$HOME/Library/LaunchAgents/${LAUNCHD_LABEL}.plist"
+SYNC_SCRIPT="$ROOT/sync-from-codex.py"
+PY_BIN=/opt/homebrew/bin/python3.11
+
+# Keep skills, rules, agents, AGENTS.md, and compatible config synced with ~/.codex.
+if [ -x "$PY_BIN" ] && [ -f "$SYNC_SCRIPT" ]; then
+    if [ "${1:-}" = "--sync" ]; then
+        exec "$PY_BIN" "$SYNC_SCRIPT" --force
+    fi
+    "$PY_BIN" "$SYNC_SCRIPT" --quiet || true
+fi
+
+check_health() {
+    /usr/bin/python3 - "$HEALTH_URL" <<'PY'
+import json, sys, urllib.request
+url = sys.argv[1]
+try:
+    with urllib.request.urlopen(url, timeout=3) as r:
+        if r.status != 200:
+            print("UNHEALTHY")
+            sys.exit(0)
+        data = json.loads(r.read().decode("utf-8"))
+        if data.get("model") == "neutrino-2" and data.get("status") == "ok":
+            print("READY")
+        else:
+            print("FOREIGN")
+except Exception:
+    print("ABSENT")
+PY
+}
+
+# Metadata/help queries do not require the backend to be running.
+case "${1:-}" in
+    -h|--help|-V|--version|help|version)
+        exec "$CODEX_BIN" --profile neutrino2-local "$@" ;;
+    --status)
+        /usr/bin/python3 - "$HEALTH_URL" <<'PY'
+import json, sys, urllib.request
+url = sys.argv[1]
+try:
+    with urllib.request.urlopen(url, timeout=3) as r:
+        d = json.loads(r.read().decode("utf-8"))
+        print(json.dumps({
+            "status": d.get("status"),
+            "model": d.get("model"),
+            "version": d.get("version"),
+            "kv": d.get("kv_label"),
+            "kv_mb": d.get("kv_mb"),
+            "max_seq": d.get("max_seq"),
+            "resident_gb": d.get("resident_gb"),
+            "phys_footprint_gb": d.get("phys_footprint_gb"),
+            "effort": d.get("effort"),
+            "stuck_detector": (d.get("stuck_detector") or {}).get("mode"),
+            "last_decode_tok_s": d.get("last_decode_tok_s"),
+        }, indent=2))
+except Exception as e:
+    print(f"NOT RUNNING ({url}): {e}", file=sys.stderr)
+    sys.exit(1)
+PY
+        exit 0 ;;
+esac
+
+if [ "${1:-}" = "exec" ]; then
+    case "${2:-}" in
+        -h|--help) exec "$CODEX_BIN" --profile neutrino2-local "$@" ;;
+    esac
+fi
+
+LIFECYCLE_SCRIPT="$HOME/.fermion/neutrino2_lifecycle.py"
+
+state=$(check_health)
+case "$state" in
+    READY)
+        "$PY_BIN" -c 'import os, sys; sys.path.insert(0, os.path.expanduser("~/.fermion")); import neutrino2_lifecycle as l; l.touch_activity()' 2>/dev/null || true ;;
+    FOREIGN)
+        printf 'Port 8000 is occupied by a non-Neutrino-2 service. Refusing to connect.\n' >&2
+        exit 69 ;;
+    ABSENT|UNHEALTHY)
+        printf 'Waking local Neutrino-2 on demand (~1s)...\n' >&2
+        if ! "$PY_BIN" "$LIFECYCLE_SCRIPT" >/dev/null; then
+            printf 'Neutrino-2 failed to auto-start. Check ~/.fermion/logs/neutrino2-serve.log\n' >&2
+            exit 69
+        fi ;;
+esac
+
+# Ensure the Responses API namespace-flattening proxy is running on 127.0.0.1:8001
+if ! /usr/bin/curl --noproxy '*' --fail --silent --max-time 2 "$PROXY_HEALTH_URL" >/dev/null 2>&1; then
+    nohup "$PY_BIN" "$PROXY_SCRIPT" --host 127.0.0.1 --port "$PROXY_PORT" >"$PROXY_LOG" 2>&1 </dev/null &
+    p_wait=0
+    while [ "$p_wait" -lt 30 ]; do
+        if /usr/bin/curl --noproxy '*' --fail --silent --max-time 1 "$PROXY_HEALTH_URL" >/dev/null 2>&1; then
+            break
+        fi
+        sleep 0.1
+        p_wait=$((p_wait + 1))
+    done
+fi
+
+# Allow non-Git exec only when invoked from this launcher root itself.
+if [ "${1:-}" = "exec" ] && [ "$(pwd -P)" = "$ROOT" ]; then
+    has_skip=0
+    for arg in "$@"; do
+        if [ "$arg" = "--skip-git-repo-check" ]; then
+            has_skip=1
+            break
+        fi
+    done
+    if [ "$has_skip" = "0" ]; then
+        shift
+        set -- exec --skip-git-repo-check "$@"
+    fi
+fi
+
+# Force Neutrino-2 model/provider via CLI -c flags (highest precedence in Codex)
+# so no project-local .codex/config.toml can silently switch back to cloud models.
+exec "$CODEX_BIN" \
+    --profile neutrino2-local \
+    -c 'model="neutrino-2"' \
+    -c 'model_provider="neutrino2_local"' \
+    -c 'model_context_window=131072' \
+    -c 'model_auto_compact_token_limit=98304' \
+    "$@"

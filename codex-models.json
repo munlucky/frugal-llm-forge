@@ -1,0 +1,41 @@
+{
+  "models": [
+    {
+      "slug": "neutrino-2",
+      "display_name": "Neutrino-2 26.4B (local Fermion 131K)",
+      "description": "Local Neutrino-2 26.4B with 131K Fermion-KV Compact on Metal 4 (127.0.0.1:8000)",
+      "visibility": "list",
+      "priority": 1,
+      "supported_in_api": true,
+      "minimal_client_version": "0.153.0",
+      "input_modalities": [
+        "text"
+      ],
+      "context_window": 131072,
+      "max_context_window": 131072,
+      "auto_compact_token_limit": 98304,
+      "truncation_policy": {
+        "mode": "tokens",
+        "limit": 16000
+      },
+      "shell_type": "shell_command",
+      "prefer_websockets": false,
+      "support_verbosity": false,
+      "supports_parallel_tool_calls": false,
+      "supports_reasoning_effort_updates": false,
+      "supports_reasoning_summary_parameter": false,
+      "supports_reasoning_summaries": false,
+      "supports_search_tool": false,
+      "include_skills_usage_instructions": true,
+      "include_apps_usage_instructions": false,
+      "include_plugin_usage_instructions": false,
+      "default_reasoning_summary": "none",
+      "default_reasoning_level": null,
+      "supported_reasoning_levels": [],
+      "experimental_supported_tools": [],
+      "model_messages": {
+        "instructions_template": "You are a local coding assistant powered by Neutrino-2 (26.4B, 131K context). Inspect files using the provided shell tools before editing. Make minimal, focused changes, preserve existing contracts, run relevant tests, and report verified results concisely. Never claim a tool or edit succeeded without observing its tool result."
+      }
+    }
+  ]
+}
