@@ -1,0 +1,68 @@
+{
+  "schemaVersion": 1,
+  "id": "neutrino-2-fermion-131k",
+  "label": "Neutrino-2 26.4B (Fermion-KV Compact 131K, effort=low)",
+  "variables": {
+    "FERMION_BIN": "~/.local/bin/fermion"
+  },
+  "modelInfo": {
+    "family": "Fermion Neutrino-2 (Inkling-2-Mini 26.4B)",
+    "parameterClass": "26.4B",
+    "quantization": "Fermion sub-2-bit (4.84GB) + Draft Tree",
+    "contextWindow": 131072,
+    "artifact": {
+      "repo": "FermionResearch/Neutrino-2",
+      "filename": "neutrino-2-mac.weights",
+      "license": "fermion-community-1.1"
+    }
+  },
+  "runtimeInfo": {
+    "engine": "fermion-research",
+    "version": "0.3.46",
+    "comparisonId": "fermion-0.3.46-metal4-131k-compact",
+    "serverPath": "~/.local/bin/fermion"
+  },
+  "lifecycle": {
+    "mode": "managed-process",
+    "start": {
+      "command": "${FERMION_BIN}",
+      "args": [
+        "serve",
+        "neutrino-2",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "8441",
+        "--ctx",
+        "131k",
+        "--kv",
+        "auto",
+        "--effort",
+        "low"
+      ],
+      "timeoutMs": 180000
+    },
+    "stopGraceMs": 5000
+  },
+  "health": {
+    "url": "http://127.0.0.1:8441/health",
+    "expectStatus": 200,
+    "startupTimeoutMs": 180000,
+    "shutdownTimeoutMs": 30000,
+    "intervalMs": 500
+  },
+  "inference": {
+    "type": "openai-compatible",
+    "baseUrl": "http://127.0.0.1:8441/v1",
+    "chatPath": "/chat/completions",
+    "model": "neutrino-2",
+    "temperature": 0,
+    "maxTokensField": "max_tokens",
+    "extraBody": {
+      "reasoning_effort": "low"
+    }
+  },
+  "evaluation": {
+    "maxTokens": 2048
+  }
+}
