@@ -380,8 +380,15 @@ def sync_config(force=False, include_mcp=False):
     }
 
 
+# Tool definitions are part of every prompt. Playwright alone adds about 5,900 tokens.
+_PROFILES = {"coding": {"playwright"}, "browser": set()}
+
+
 def _excluded():
-    excluded = {"neutrino2-worker", "node_repl", "computer-use"}
+    profile = os.getenv("NEUTRINO2_CODEX_PROFILE") or "coding"
+    if profile not in _PROFILES:
+        raise ValueError(f"NEUTRINO2_CODEX_PROFILE must be one of: {', '.join(_PROFILES)}")
+    excluded = {"neutrino2-worker", "node_repl", "computer-use"} | _PROFILES[profile]
     excluded.update(x.strip() for x in os.getenv("NEUTRINO2_CODEX_EXCLUDED_MCPS", "").split(","))
     return excluded
 

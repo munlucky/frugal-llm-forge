@@ -22,6 +22,7 @@ NAME = ".launch-receipt"
 MAGIC = "neutrino2-launch-1"
 ENVIRONMENT = (
     "HOME", "PRIMARY_CODEX_HOME", "NEUTRINO2_CODEX_HOME", "NEUTRINO2_CODEX_EXCLUDED_MCPS",
+    "NEUTRINO2_CODEX_PROFILE",
     "NEUTRINO2_PROXY_PORT", "NEUTRINO2_PORT", "TMPDIR", "TEMP", "TMP", "PYTHONHOME",
 )
 # Perl compares whole seconds. A file changed this recently could change again unnoticed.

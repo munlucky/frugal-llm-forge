@@ -163,3 +163,14 @@ def test_launcher_routing(tmp_path, home, monkeypatch):
     assert 'model="neutrino-2"' in output and 'model_provider="neutrino2_local"' in output
     assert (home / "actions").read_text().splitlines() == ["sync --quiet", "sync --quiet", "serve start"]
     assert "127.0.0.1:8001/_proxy_health" in (home / "probes").read_text()
+
+
+def test_codex_profile(monkeypatch):
+    monkeypatch.delenv("NEUTRINO2_CODEX_EXCLUDED_MCPS", raising=False)
+    monkeypatch.delenv("NEUTRINO2_CODEX_PROFILE", raising=False)
+    assert "playwright" in sync_config._excluded()
+    monkeypatch.setenv("NEUTRINO2_CODEX_PROFILE", "browser")
+    assert "playwright" not in sync_config._excluded()
+    monkeypatch.setenv("NEUTRINO2_CODEX_PROFILE", "typo")
+    with pytest.raises(ValueError):
+        sync_config._excluded()
