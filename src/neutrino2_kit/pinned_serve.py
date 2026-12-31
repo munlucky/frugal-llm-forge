@@ -17,7 +17,8 @@ import sys
 import time
 from pathlib import Path
 
-MIN_TOKENS = 1024  # Fermion does not spill shorter conversations to disk either.
+MIN_PIN_TOKENS = 512  # Small excerpts can stay in RAM even below Fermion's disk spill threshold.
+MIN_CONTINUATION_TOKENS = 1024
 MAX_PINS = 256
 # Large pins also go to disk, so that a restarted server need not read the same files again.
 MIN_DISK_TOKENS = 4096
@@ -127,7 +128,7 @@ def install(runtime_class, state_class, version="0"):
         opener = len(self._gen_opener)
         body = prompt[:-opener] if opener and prompt[-opener:] == self._gen_opener else prompt
         cut = boundary(body, system, user, answered, ends) if user is not None and self.engine.has_snapshots() else 0
-        if cut >= MIN_TOKENS and done < cut <= self._conv_max_tokens:
+        if cut >= MIN_PIN_TOKENS and done < cut <= self._conv_max_tokens:
             head, tokens = tokens[:cut - done], tokens[cut - done:]
             self._engine_prefill(head, need_logits=False)
             self._cached_ids.extend(head)
@@ -145,7 +146,7 @@ def install(runtime_class, state_class, version="0"):
         record = self._conv_snaps.get(self._conv_cur_slot)
         added = len(self._cached_ids) - len(record["ids"]) if record is not None else 0
         if added > 0 and _key(record["ids"]) in self.__dict__.get("_pins", ()):
-            if added < MIN_TOKENS:
+            if added < MIN_CONTINUATION_TOKENS:
                 return  # Reading these again is cheaper than another copy of a large pin.
             self._conv_cur_slot = None  # Keep the pin. The conversation gets a slot of its own.
         return save(self)

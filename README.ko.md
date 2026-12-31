@@ -62,7 +62,7 @@ neutrino2-kit setup codex --print
 neutrino2-kit setup codex --write
 ```
 
-먼저 `neutrino2_health`로 상태를 확인합니다. 필요하면 `auto_wake=true`로 기동합니다. `neutrino2_analyze_files`는 읽기 분량을 제한해 파일을 분석합니다. Python 입력이 크면 기본값 `detail="auto"`가 질문에 나온 정의와 직접 의존 코드만 읽고 그 목록을 Coverage Notice에 표시합니다. 파일 전체가 필요하면 `detail="full"`을 쓰세요. 정의 이름을 넣은 짧은 질문에는 기본적으로 숨은 추론 없이 근거 코드를 인용해 답합니다. 계산이나 복잡한 흐름을 묻는 질문에는 `reasoning_effort="low"`를 지정하세요. `neutrino2_review_diff`는 작업 트리, 스테이징 영역 또는 커밋 범위를 검토합니다. `neutrino2_draft_patch`는 패치 초안만 작성합니다. **Coverage Notice**에서 빠진 내용을 확인하세요. `neutrino2_ask`의 대화 내역은 현재 워커 프로세스에서만 유지됩니다. [워커 스킬](adapters/skills/neutrino2-worker/SKILL.md)도 참고하세요.
+먼저 `neutrino2_health`로 상태를 확인합니다. 필요하면 `auto_wake=true`로 기동합니다. `neutrino2_analyze_files`는 읽기 분량을 제한해 파일을 분석합니다. Python 입력이 크면 기본값 `detail="auto"`가 질문에 나온 정의와 직접 의존 코드만 읽고 그 목록을 Coverage Notice에 표시합니다. 파일 전체가 필요하면 `detail="full"`을 쓰세요. 파일 분석의 기본값은 `reasoning_effort="none"`이며, 기존 `"auto"`도 같은 값으로 처리합니다. 질문 형식에 따라 추론 강도가 바뀌지 않습니다. 계산이나 복잡한 흐름을 추적할 때는 `"low"` 또는 `"medium"`을 지정하고 인용한 근거를 확인하세요. `neutrino2_review_diff`는 작업 트리, 스테이징 영역 또는 커밋 범위를 검토합니다. `neutrino2_draft_patch`는 패치 초안만 작성합니다. **Coverage Notice**에서 빠진 내용을 확인하세요. `neutrino2_ask`의 대화 내역은 현재 워커 프로세스에서만 유지됩니다. [워커 스킬](adapters/skills/neutrino2-worker/SKILL.md)도 참고하세요.
 
 ## 선택 어댑터
 

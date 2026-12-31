@@ -389,12 +389,9 @@ def _read_files_bundle(
 _FILES_SYSTEM = "You are a fast, precise local coding worker (Neutrino-2 26.4B) for a parent coding agent."
 _FOCUS_MIN_CHARS = int(6000 * CHARS_PER_TOKEN_EST)
 _FILE_HEADER = r"(?m)^=== FILE: (.*) ===$"
-# Quoting the deciding code before the answer replaces hidden thinking for lookups.
 _EVIDENCE_FORM = (
-    "Reply with only these lines:\n"
-    "Evidence: file.py:line and the shortest deciding code\n"
-    "Steps: one short line, only if a value or condition must be worked out\n"
-    "Answer: the answer. Name any definition that is needed but not shown."
+    "Use only shown code. Name missing definitions instead of guessing. "
+    "Follow the requested format, otherwise give one concise line with the answer and supporting file:line."
 )
 _hot_bundles: deque[bytes] = deque(maxlen=4)
 _server_pins = False
@@ -407,14 +404,6 @@ def _bundle_sources(bundle):
         (path, "\n".join(line.partition(": ")[2] for line in body.strip("\n").split("\n")))
         for path, body in zip(parts[1::2], parts[2::2])
     ]
-
-
-def _is_question(task):
-    task = task.strip()
-    if len(task) > 300 or "\n" in task or not task.endswith(("?", "\uff1f")) or task.count("?") > 1:
-        return False
-    # A call with numbers asks for arithmetic, which was wrong without thinking.
-    return not re.search(r"\w\([^()]*\d[^()]*\)", task)
 
 
 def _is_hot(bundle):
@@ -937,7 +926,7 @@ async def neutrino2_analyze_files(
     paths: list[str],
     task: str,
     workspace_root: str = "",
-    reasoning_effort: str = "auto",
+    reasoning_effort: str = "none",
     max_chars_per_file: int = 48000,
     max_tokens: int = 2048,
     detail: Literal["auto", "full", "focused", "skeleton"] = "auto",
@@ -946,8 +935,7 @@ async def neutrino2_analyze_files(
 
     detail="auto" reads complete files, or for large Python inputs only the definitions that the task names
     (`function`, file.py:123) with their direct dependencies. Name them in the task. "full" always reads complete files.
-    reasoning_effort="auto" answers a short question about named definitions from quoted evidence without thinking,
-    and uses "low" otherwise. Ask for "low" when the answer needs arithmetic.
+    reasoning_effort defaults to "none" ("auto" is an alias). Ask for "low" when the answer needs arithmetic.
     Use detail="skeleton" for Python signatures and docstrings or other language declarations.
     Blocks obvious credential/secret paths (.ssh, .aws, .env, *.pem/*.key). If workspace_root is given,
     all paths must resolve inside it. Reports any truncated or unreviewed files in [Coverage Notice].
@@ -963,40 +951,28 @@ async def neutrino2_analyze_files(
     if not bundle:
         return "ERROR: No readable files provided." + _format_coverage_footer(truncated, skipped, warnings)
 
-    instructions = (
-        "Analyze the source above. Cite exact file paths and line numbers. "
-        "Lead with the answer and add only what the task asks for."
-    )
+    if reasoning_effort.strip().lower() == "auto":
+        reasoning_effort = "none"
+
     label = "Source Files"
     focus = None
-    lookup = reasoning_effort.strip().lower() == "auto" and _is_question(task) and detail != "skeleton"
     large = detail == "auto" and len(bundle) > _FOCUS_MIN_CHARS and not _is_hot(bundle)
-    if (lookup or large or detail == "focused") and not truncated:
+    if (large or detail == "focused") and not truncated:
         from .focus import select
 
         focus = select(task, _bundle_sources(bundle))
-    lookup = lookup and focus is not None
-    if not large and detail != "focused":
-        focus = None
     if focus and detail == "auto" and len(focus[0]) > len(bundle) // 2:
         focus = None
     if focus:
         excerpts, names = focus
         label = "Source Excerpts"
-        instructions += (
-            " Only excerpts are shown. If the answer depends on code that is not shown, "
-            "say which definition is missing instead of guessing."
-        )
         warnings.append(
             f'Focused input. Only these definitions were read: {", ".join(names)}. '
             'Use detail="full" for complete files'
         )
+    request = f"{task}\n\n{_EVIDENCE_FORM}"
     if detail == "skeleton":
-        instructions += " Only declarations are shown. Do not infer implementation details."
-    request = f"{instructions}\n\nTask:\n{task}"
-    if lookup:
-        reasoning_effort = "none"
-        request = f"{task}\n\n{_EVIDENCE_FORM}"
+        request += " Declarations only. Do not infer implementation details."
     messages = _bundle_messages(_FILES_SYSTEM, label, excerpts if focus else bundle, request)
 
     reply = await _in_thread(

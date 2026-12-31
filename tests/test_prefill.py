@@ -143,6 +143,20 @@ def test_pin_with_thinking_off():
     assert [runtime.ask(prompt([q]) + opener) for q in (10, 11)] == [5007, 5]
 
 
+@pytest.mark.parametrize("size, second", [(509, 514), (510, 3), (700, 3)])
+def test_small_pin_is_memory_only(tmp_path, size, second):
+    runtime_class, state = make_runtime()
+    pinned_serve.install(runtime_class, state)
+    runtime = runtime_class(tmp_path)
+    assert runtime.ask(prompt([10], size=size)) == size + 5
+    assert runtime.ask(prompt([11], size=size)) == second
+    assert not list(tmp_path.rglob("*.fkvsnap"))
+    # Changed source cannot reuse the previous snapshot.
+    changed = prompt([12], size=size)
+    changed[1] = 42
+    assert runtime.ask(changed) == len(changed)
+
+
 def test_short_prompts_are_not_pinned():
     runtime_class, state = make_runtime()
     pinned_serve.install(runtime_class, state)
@@ -254,19 +268,34 @@ def test_auto_detail(tmp_path, capture):
     ("What does `target_fn` return?", {}, "none"),
     ("What does `target_fn` return?", {"detail": "full"}, "none"),
     ("What does `target_fn` return?", {"reasoning_effort": "low"}, "low"),
-    ("What does `target_fn` return? Why?", {}, "auto"),
-    ("Explain `target_fn` in detail.", {}, "auto"),
-    ("Is there a bug in `target_fn`?", {}, "auto"),
-    ("What does `target_fn(12)` return?", {}, "auto"),
-    ("How does this work?", {}, "auto"),
+    ("What does `target_fn` return? Why?", {}, "none"),
+    ("Explain `target_fn` in detail.", {}, "none"),
+    ("Is there a bug in `target_fn`?", {}, "none"),
+    ("What does `target_fn(12)` return?", {}, "none"),
+    ("How does this work?", {}, "none"),
+    ("Explain this.", {"reasoning_effort": "auto"}, "none"),
+    ("Explain this.", {"reasoning_effort": "medium"}, "medium"),
+    ("What does this expose?", {"detail": "skeleton"}, "none"),
+    ("한국어로 정리해 줘.\n근거도 포함해 줘.", {}, "none"),
 ])
-def test_lookup_effort(tmp_path, capture, task, kwargs, effort):
+def test_fixed_analysis_effort(tmp_path, capture, task, kwargs, effort):
     path = tmp_path / "a.py"
     path.write_text(SOURCE_A)
     asyncio.run(worker.neutrino2_analyze_files([str(path)], task, **kwargs))
     assert capture.effort == effort
-    assert ("Evidence:" in capture[-1][-1]["content"]) == (effort == "none")
+    request = capture[-1][-1]["content"]
+    assert task in request and "file:line" in request and "missing definitions" in request
+    if kwargs.get("detail") == "skeleton":
+        assert "Do not infer implementation details" in request
     assert worker._normalize_reasoning_effort("auto") == "low"
+
+
+def test_full_analysis_skips_symbol_selection(tmp_path, monkeypatch, capture):
+    path = tmp_path / "a.py"
+    path.write_text(SOURCE_A)
+    monkeypatch.setattr(focus, "select", lambda *_: pytest.fail("unnecessary selection"))
+    asyncio.run(worker.neutrino2_analyze_files([str(path)], "What does `target_fn` return?", detail="full"))
+    assert "9:     return helper(x)" in capture[-1][1]["content"]
 
 
 def test_shape_without_pins():
