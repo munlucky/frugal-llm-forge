@@ -70,6 +70,12 @@ def test_primary_guard(home, monkeypatch):
         sync_config.sync_config()
 
 
+def test_plist_template_is_valid_before_rendering():
+    template = plistlib.loads((ADAPTERS / "launchd/com.fermion.neutrino2.plist").read_bytes())
+    assert template["ProgramArguments"][:2] == ["__FERMION__", "serve"]
+    assert "__FERMION__" not in service.render()
+
+
 def test_service(home, monkeypatch, capsys):
     launch = MagicMock()
     monkeypatch.setattr(service.subprocess, "run", launch)

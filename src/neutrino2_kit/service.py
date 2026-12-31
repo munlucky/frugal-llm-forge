@@ -19,7 +19,7 @@ ACTIONS = ("print", "install", "uninstall", "start", "stop", "restart", "reload"
 def render():
     template = (ADAPTERS / "launchd" / (LABEL + ".plist")).read_text(encoding="utf-8")
     entry = "\n".join(f"\t\t<string>{escape(part)}</string>" for part in lifecycle.fermion_entry())
-    text = template.replace("__HOME__", escape(str(Path.home()))).replace("__FERMION__", entry)
+    text = template.replace("__HOME__", escape(str(Path.home()))).replace("\t\t<string>__FERMION__</string>", entry)
     plistlib.loads(text.encode())
     return text
 
