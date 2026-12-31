@@ -5,6 +5,7 @@ import json
 import os
 import stat
 import sys
+import time
 import tomllib
 from functools import lru_cache
 from pathlib import Path
@@ -115,7 +116,7 @@ def _is_home(path, home, home_stat):
 
 @lru_cache(maxsize=1)
 def _project_groups(paths):
-    # Group only literal siblings. No filesystem state survives a sync.
+    # Group only literal siblings.
     groups = {}
     for path in paths:
         parent, name = os.path.split(path)
@@ -128,6 +129,40 @@ def _project_groups(paths):
 def _alias_candidates(parent, entries, home_stat):
     if not parent or len(entries) < 8 or os.name != "posix":
         return entries
+    stamp = _directory_stamp(parent)
+    key = (parent, home_stat.st_dev, home_stat.st_ino)
+    cached = _alias_cache.get(key)
+    if stamp and cached and cached[0] == stamp and cached[1] is entries:
+        return cached[2]
+    result = _scan_candidates(parent, entries, home_stat)
+    if stamp and stamp == _directory_stamp(parent):
+        if len(_alias_cache) >= 32:
+            _alias_cache.clear()
+        _alias_cache[key] = stamp, entries, result
+    return result
+
+
+_alias_cache = {}
+
+
+def _directory_stamp(path):
+    # Do not trust a timestamp in the current filesystem clock tick.
+    now = time.time_ns()
+    try:
+        info = os.stat(path)
+    except OSError:
+        return None
+    latest = max(info.st_mtime_ns, info.st_ctime_ns)
+    # Linux may timestamp multiple operations with one coarse kernel tick.
+    tick = 1_000 if sys.platform == "darwin" else 20_000_000
+    if latest % 1_000_000 == 0:
+        tick = 1_000_000_000
+    if latest + tick >= now or not stat.S_ISDIR(info.st_mode):
+        return None
+    return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _scan_candidates(parent, entries, home_stat):
     try:
         children = os.scandir(parent)
     except (FileNotFoundError, NotADirectoryError):
@@ -158,7 +193,7 @@ def _alias_candidates(parent, entries, home_stat):
         return entries
     if not possible_alias:
         return ()
-    return ((path, name) for path, name in entries if name not in ordinary)
+    return tuple((path, name) for path, name in entries if name not in ordinary)
 
 
 def _home_aliases(projects, home, home_stat):
@@ -201,7 +236,8 @@ def _shared_prefix(src, home, dst):
     prefix = Path(os.path.commonpath(paths))
     if prefix == Path("/"):
         return None
-    return prefix, tuple(Path(p).relative_to(prefix).parts for p in paths)
+    components = tuple(str(p) for p in reversed(prefix.parents) if p != Path("/")) + (str(prefix),)
+    return components, tuple(Path(p).relative_to(prefix).parts for p in paths)
 
 
 def _sync_paths():
@@ -215,8 +251,10 @@ def _sync_paths():
         )
         plan = _shared_prefix(*paths)
         if plan:
-            prefix, tails = plan
-            base = str(prefix.resolve())
+            components, tails = plan
+            base = components[-1]
+            if any(map(os.path.islink, components)):
+                base = str(Path(base).resolve())
             resolved = []
             for path, parts in zip(paths, tails):
                 current = base
@@ -269,6 +307,51 @@ def _files(src, dst):
     )
 
 
+_last_links = None
+
+
+def _sync_links(src, dst, links):
+    global _last_links
+    source_stamp = _directory_stamp(src) if os.name == "posix" else None
+    target_stamp = _directory_stamp(dst) if source_stamp else None
+    cacheable = bool(target_stamp)
+    key = src, dst, source_stamp, target_stamp
+    cached = _last_links
+    if cacheable and cached and cached[0] == key:
+        return list(cached[1])
+    if not target_stamp and not dst.is_dir():
+        dst.mkdir(parents=True, exist_ok=True)
+    linked = []
+    for name, source, target in links:
+        # A source symlink can become live or dangling without changing src.
+        if cacheable:
+            try:
+                is_link = stat.S_ISLNK(os.lstat(source).st_mode)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                cacheable = False
+            else:
+                cacheable = not is_link
+        if not cacheable and not os.path.exists(source):
+            continue
+        try:
+            link = os.readlink(target)
+            # Windows readlink can return the substitution path with a device prefix.
+            direct = link == source or (os.name == "nt" and Path(target).resolve() == Path(source).resolve())
+        except OSError:
+            direct = False
+        if not direct:
+            source, target = Path(source), Path(target)
+            if target.exists() or target.is_symlink():
+                target.rename(backup_path(target))
+            target.symlink_to(source, target_is_directory=source.is_dir())
+        linked.append(name)
+    if cacheable and source_stamp == _directory_stamp(src) and target_stamp == _directory_stamp(dst):
+        _last_links = key, tuple(linked)
+    return linked
+
+
 def sync_config(force=False, include_mcp=False):
     src, home, dst = _sync_paths()
     config, output, profile_path, links = _files(src, dst)
@@ -294,24 +377,7 @@ def sync_config(force=False, include_mcp=False):
         else:
             aliases = frozenset(_home_aliases(projects, home, home_stat))
     text, trusted_count = _render(original, str(src), str(dst), str(home), _port(), servers, aliases)
-    if not dst.is_dir():
-        dst.mkdir(parents=True, exist_ok=True)
-    linked = []
-    for name, source, target in links:
-        if not os.path.exists(source):
-            continue
-        try:
-            link = os.readlink(target)
-            # Windows readlink can return the substitution path with a device prefix.
-            direct = link == source or (os.name == "nt" and Path(target).resolve() == Path(source).resolve())
-        except OSError:
-            direct = False
-        if not direct:
-            source, target = Path(source), Path(target)
-            if target.exists() or target.is_symlink():
-                target.rename(backup_path(target))
-            target.symlink_to(source, target_is_directory=source.is_dir())
-        linked.append(name)
+    linked = _sync_links(src, dst, links)
     changed = _sync_file(output, text)
     if not profile_path.exists():
         profile_cfg = {

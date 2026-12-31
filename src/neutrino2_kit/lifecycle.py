@@ -35,6 +35,8 @@ IDLE_STOP_SEC = int(os.environ.get("NEUTRINO2_IDLE_STOP_SEC", "0"))
 def touch_activity() -> None:
     try:
         try:
+            if IDLE_STOP_SEC == 0 and 0 <= time.time() - LAST_USED_FILE.stat().st_mtime < 1:
+                return
             os.utime(LAST_USED_FILE, None)
         except FileNotFoundError:
             STATE.mkdir(mode=0o700, parents=True, exist_ok=True)

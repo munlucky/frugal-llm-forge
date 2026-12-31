@@ -21,6 +21,7 @@ import json as _json
 import math
 import os
 import re
+import socket
 import stat
 import subprocess
 import threading
@@ -33,7 +34,6 @@ from pathlib import Path
 from tempfile import gettempdir
 from typing import Any, Literal
 from urllib.parse import urlsplit
-from urllib.request import getproxies_environment
 
 import httpx
 import msgspec
@@ -406,13 +406,25 @@ def _format_coverage_footer(
 
 _clients = threading.local()
 _DEFAULT_HTTPX_CLIENT = httpx.Client
+_DEFAULT_CONNECTION = http.client.HTTPConnection
 
 
+def getproxies_environment():
+    get = os.environ.get
+    proxies = (get("http_proxy"), get("HTTP_PROXY"), get("https_proxy"), get("HTTPS_PROXY"),
+               get("all_proxy"), get("ALL_PROXY"))
+    if any(proxies):
+        return (*proxies, get("no_proxy"), get("NO_PROXY"))
+    return ()
+
+
+@lru_cache(maxsize=8)
 def _direct_origin(url):
     parsed = urlsplit(url)
     if (
         parsed.scheme == "http" and parsed.hostname in ("localhost", "127.0.0.1", "::1")
         and parsed.username is None and url.isascii() and not parsed.query and not parsed.fragment
+        and not re.search(r"[\x00-\x20\x7f]", url)
     ):
         return parsed.netloc
     return None
@@ -436,20 +448,102 @@ class _LocalResponse:
 class _LocalClient:
     def __init__(self, origin, timeout):
         self.origin = origin
-        self.connection = http.client.HTTPConnection(origin, timeout=timeout)
+        self.timeout = timeout
+        parsed = urlsplit("//" + origin)
+        self.address = parsed.hostname, parsed.port or 80
+        self.sock = self.reader = None
+        # Respect instrumented HTTPConnection implementations.
+        self.connection = None
+        if http.client.HTTPConnection is not _DEFAULT_CONNECTION:
+            self.connection = http.client.HTTPConnection(origin, timeout=timeout)
+
+    def close(self):
+        if self.connection is not None:
+            self.connection.close()
+        if self.reader is not None:
+            self.reader.close()
+            self.reader = None
+        if self.sock is not None:
+            self.sock.close()
+            self.sock = None
+
+    def makefile(self, mode):
+        # HTTPResponse takes ownership of the still-unconsumed buffered stream.
+        reader, self.reader = self.reader, None
+        return reader
+
+    def _fallback(self, method, url):
+        # Decode the original response, never resend a POST to change parsers.
+        try:
+            with http.client.HTTPResponse(self, method=method) as response:
+                response.begin()
+                return self._response(response, method, url)
+        finally:
+            self.close()
+
+    @staticmethod
+    def _response(response, method, url):
+        return httpx.Response(
+            response.status, content=response.read(), headers=response.getheaders(),
+            request=httpx.Request(method, url),
+        )
+
+    def _receive(self, method, url):
+        # peek leaves fragmented or complex responses intact for the full parser.
+        data = self.reader.peek(1)
+        end = data.find(b"\r\n\r\n")
+        if (
+            end < 0 or not data.startswith((b"HTTP/1.1 2", b"HTTP/1.0 2"))
+            or not data[9:12].isdigit() or data[12:13] != b" "
+        ):
+            return self._fallback(method, url)
+        status = int(data[9:12])
+        length = None
+        close = data.startswith(b"HTTP/1.0")
+        for line in data[:end].lower().split(b"\r\n")[1:]:
+            name, sep, value = line.partition(b":")
+            if (
+                not sep or not name or name.strip() != name
+                or name in (b"transfer-encoding", b"content-encoding")
+            ):
+                return self._fallback(method, url)
+            if name == b"content-length":
+                value = value.strip()
+                if length is not None or not value.isdigit() or len(value) > 9:
+                    return self._fallback(method, url)
+                length = int(value)
+            elif name == b"connection":
+                close |= b"close" in value
+        if length is None or status == 204:
+            return self._fallback(method, url)
+        self.reader.read(end + 4)
+        body = self.reader.read(length)
+        if len(body) != length:
+            raise http.client.IncompleteRead(body, length - len(body))
+        if close or len(data) > end + 4 + length:
+            self.close()
+        return _LocalResponse(status, body)
 
     def _request(self, method, url, body=None, headers=None):
+        path = urlsplit(url).path or "/"
         try:
-            self.connection.request(method, urlsplit(url).path or "/", body, headers or {})
-            with self.connection.getresponse() as response:
-                body = response.read()
-                if 200 <= response.status < 300 and not response.getheader("Content-Encoding"):
-                    return _LocalResponse(response.status, body)
-                # Let httpx handle error bodies, status exceptions and decompression.
-                return httpx.Response(
-                    response.status, content=body, headers=response.getheaders(),
-                    request=httpx.Request(method, url),
-                )
+            if self.connection is not None:
+                self.connection.request(method, path, body, headers or {})
+                with self.connection.getresponse() as response:
+                    return self._response(response, method, url)
+            head = f"{method} {path} HTTP/1.1\r\nHost: {self.origin}\r\nAccept-Encoding: identity\r\n"
+            if body is not None:
+                head += f"Content-Length: {len(body)}\r\n"
+            for name, value in (headers or {}).items():
+                if "\r" in value or "\n" in value or not re.fullmatch(r"[A-Za-z0-9-]+", name):
+                    raise ValueError("Invalid HTTP header")
+                head += f"{name}: {value}\r\n"
+            if self.sock is None:
+                self.sock = socket.create_connection(self.address, self.timeout)
+                self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                self.reader = self.sock.makefile("rb")
+            self.sock.sendall((head + "\r\n").encode("ascii") + (body or b""))
+            return self._receive(method, url)
         except TimeoutError as exc:
             raise httpx.TimeoutException(str(exc)) from exc
         except (OSError, http.client.HTTPException) as exc:
@@ -458,7 +552,7 @@ class _LocalClient:
     def get(self, url):
         if _direct_origin(url) != self.origin:
             # The health endpoint may be configured independently.
-            with httpx.Client(timeout=self.connection.timeout) as client:
+            with httpx.Client(timeout=self.timeout) as client:
                 return client.get(url)
         return self._request("GET", url)
 
@@ -475,7 +569,7 @@ def _client_request(operation, timeout, wake):
     origin = None
     if httpx.Client is _DEFAULT_HTTPX_CLIENT and not proxies:
         origin = _direct_origin(NEUTRINO2_BASE_URL)
-    key = (os.getpid(), httpx.Client, NEUTRINO2_BASE_URL, timeout, wake, proxies)
+    key = (os.getpid(), httpx.Client, http.client.HTTPConnection, NEUTRINO2_BASE_URL, timeout, wake, proxies)
     for attempt in range(2):
         if getattr(_clients, "key", None) != key:
             if hasattr(_clients, "stack"):
@@ -486,7 +580,7 @@ def _client_request(operation, timeout, wake):
             _clients.stack = ExitStack()
             if origin:
                 _clients.client = _LocalClient(origin, timeout)
-                _clients.stack.callback(_clients.client.connection.close)
+                _clients.stack.callback(_clients.client.close)
             else:
                 _clients.client = _clients.stack.enter_context(httpx.Client(timeout=timeout))
             _clients.key = key
@@ -507,6 +601,9 @@ def _client_request(operation, timeout, wake):
                 _clients.key = None
                 _clients.stack.close()
                 raise
+            # Spend the existing transport retry on httpx if the raw socket failed.
+            if origin and http.client.HTTPConnection is _DEFAULT_CONNECTION:
+                origin = None
         _clients.key = None
         _clients.stack.close()
 
@@ -564,7 +661,7 @@ def _warm_prefix(client, payload, headers):
                 break
     except (httpx.HTTPError, OSError, ValueError, TypeError, AttributeError, RuntimeError):
         if isinstance(client, _LocalClient):
-            client.connection.close()
+            client.close()
 
 
 def _call_neutrino2_sync(
