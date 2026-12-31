@@ -165,6 +165,29 @@ def test_launcher_routing(tmp_path, home, monkeypatch):
     assert "127.0.0.1:8001/_proxy_health" in (home / "probes").read_text()
 
 
+@pytest.mark.parametrize("failures", [2, 99])
+def test_reload_waits_for_the_old_server(home, monkeypatch, failures):
+    calls = []
+
+    def launchctl(command, check):
+        calls.append(command[1])
+        if command[1] == "bootstrap" and calls.count("bootstrap") <= failures:
+            raise service.subprocess.CalledProcessError(5, command)
+        return MagicMock(returncode=0)
+
+    monkeypatch.setattr(service.subprocess, "run", launchctl)
+    monkeypatch.setattr(service.sys, "platform", "darwin")
+    monkeypatch.setattr(service.os, "getuid", lambda: 500, raising=False)
+    monkeypatch.setattr(service.time, "sleep", lambda seconds: None)
+    if failures == 99:
+        with pytest.raises(service.subprocess.CalledProcessError):
+            service.service("reload")
+        assert calls.count("bootstrap") == service.BOOTSTRAP_TRIES
+    else:
+        service.service("reload")
+        assert calls == ["bootout", "bootstrap", "bootstrap", "bootstrap", "kickstart"]
+
+
 def test_codex_profile(monkeypatch):
     monkeypatch.delenv("NEUTRINO2_CODEX_EXCLUDED_MCPS", raising=False)
     monkeypatch.delenv("NEUTRINO2_CODEX_PROFILE", raising=False)

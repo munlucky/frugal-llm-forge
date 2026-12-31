@@ -4,6 +4,7 @@ import os
 import plistlib
 import subprocess
 import sys
+import time
 from pathlib import Path
 from xml.sax.saxutils import escape
 
@@ -11,6 +12,7 @@ from . import lifecycle
 from .files import ADAPTERS, replace_file
 
 LABEL = "com.fermion.neutrino2"
+BOOTSTRAP_TRIES = 20
 ACTIONS = ("print", "install", "uninstall", "start", "stop", "restart", "reload", "status")
 
 
@@ -63,5 +65,13 @@ def service(action, dry_run=False, reload=False):
         if action != "reload":
             return 0
     if action in ("reload", "start"):
-        run("bootstrap", domain, str(path))
+        # bootout returns before the old server is gone. Until then bootstrap fails.
+        for attempt in range(BOOTSTRAP_TRIES):
+            try:
+                run("bootstrap", domain, str(path))
+                break
+            except subprocess.CalledProcessError:
+                if attempt == BOOTSTRAP_TRIES - 1:
+                    raise
+                time.sleep(1)
     return run("kickstart", "-k", target)
