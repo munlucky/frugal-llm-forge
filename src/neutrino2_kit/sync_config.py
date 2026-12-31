@@ -38,7 +38,6 @@ def local_config():
         **model,
         "model_catalog_json": str(ADAPTERS / "codex-isolated/codex-models.json"),
         "web_search": "disabled",
-        "profiles": {"neutrino2-local": model},
         "features": {
             "apps": False,
             "plugins": False,
@@ -112,6 +111,15 @@ def sync_config(force=False, include_mcp=False):
             target.symlink_to(source, target_is_directory=source.is_dir())
         linked.append(name)
     changed = replace_file(dst / "config.toml", text)
+    profile_path = dst / "neutrino2-local.config.toml"
+    if not profile_path.exists():
+        profile_cfg = {
+            "model": "neutrino-2",
+            "model_provider": "neutrino2_local",
+            "model_context_window": 131072,
+            "model_auto_compact_token_limit": 98304,
+        }
+        replace_file(profile_path, tomlkit.dumps(profile_cfg))
     return {
         "changed": changed,
         "linked": linked,

@@ -49,6 +49,10 @@ def test_sync(home, monkeypatch):
     assert not (dst / "auth.json").exists()
     parsed = tomllib.loads((dst / "config.toml").read_text(encoding="utf-8"))
     assert parsed["model"] == "neutrino-2"
+    assert "profiles" not in parsed
+    profile = tomllib.loads((dst / "neutrino2-local.config.toml").read_text(encoding="utf-8"))
+    assert profile["model"] == "neutrino-2"
+    assert profile["model_provider"] == "neutrino2_local"
     assert parsed["approval_policy"] == "on-request"
     assert parsed["agents"] == {"enabled": False}
     assert parsed["projects"][str(home)]["trust_level"] == "untrusted"
