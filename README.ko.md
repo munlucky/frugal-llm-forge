@@ -40,6 +40,8 @@ neutrino2-kit serve stop
 
 로컬 워커는 요청이 들어오면 `http://127.0.0.1:8000/v1`에 연결할 Fermion을 자동으로 시작합니다. 실행 파일 경로는 `FERMION_BIN`으로 지정합니다. 기본 옵션은 `--ctx 131k --kv auto --effort low --temperature 0 --max-new-ceiling 16384`입니다. 감시 프로세스는 직접 시작한 자식 프로세스만 종료합니다. 유휴 종료를 쓰려면 `NEUTRINO2_IDLE_STOP_SEC`에 양의 초 단위를 지정하세요. 다른 관리자가 시작한 서버는 해당 관리자로 종료하세요.
 
+킷이 시작한 서버는 `pinned_serve.py`를 거쳐 Fermion을 실행합니다. 마지막 사용자 메시지 직전에 프롬프트 스냅샷을 하나 더 저장하므로, 같은 파일에 대한 새 질문이나 같은 디렉터리의 새 `codex exec`는 앞부분을 다시 읽지 않습니다. 적용되면 `/health`에 `"prompt_pins": true`가 표시됩니다. `fermion` 스크립트의 첫 줄이 일반 Python 경로일 때만 적용하며, 아니면 원래 Fermion을 그대로 실행합니다. 파일 내용을 포함한 프롬프트는 기존과 같이 Fermion 캐시(`~/.fermion/studio/prefix_cache`)에 기록될 수 있습니다. 큰 스냅샷은 최근 4개까지 `kit_pins_*`에 남아 재시작 후에도 재사용되며, 토큰당 약 8KB를 차지합니다. 지우려면 이 디렉터리를 삭제하고, 끄려면 서버 환경에 `COLLIDER_NO_PREFIX_CACHE=1`을 지정하세요.
+
 이미 구동 중인 호환 서버를 쓸 때는 워커 환경의 `NEUTRINO2_BASE_URL`에 신뢰할 수 있는 주소를 지정하세요. 상태 경로는 `NEUTRINO2_HEALTH_URL`, 인증 키는 `NEUTRINO2_API_KEY`로 설정합니다. 다른 호스트의 서버는 별도로 기동해야 합니다. 선택한 파일 내용과 diff가 해당 서버에 전송됩니다. 파일 도구에는 `workspace_root`를 지정하고 민감 정보를 미리 확인하세요. 파일명 검사만으로 파일 내용이나 diff 속 비밀값을 걸러낼 수는 없습니다.
 
 ## 클라이언트 연결
@@ -60,13 +62,13 @@ neutrino2-kit setup codex --print
 neutrino2-kit setup codex --write
 ```
 
-먼저 `neutrino2_health`로 상태를 확인합니다. 필요하면 `auto_wake=true`로 기동합니다. `neutrino2_analyze_files`는 읽기 분량을 제한해 파일을 분석하고, `neutrino2_review_diff`는 작업 트리, 스테이징 영역 또는 커밋 범위를 검토합니다. `neutrino2_draft_patch`는 패치 초안만 작성합니다. **Coverage Notice**에서 빠진 내용을 확인하세요. `neutrino2_ask`의 대화 내역은 현재 워커 프로세스에서만 유지됩니다. [워커 스킬](adapters/skills/neutrino2-worker/SKILL.md)도 참고하세요.
+먼저 `neutrino2_health`로 상태를 확인합니다. 필요하면 `auto_wake=true`로 기동합니다. `neutrino2_analyze_files`는 읽기 분량을 제한해 파일을 분석합니다. Python 입력이 크면 기본값 `detail="auto"`가 질문에 나온 정의와 직접 의존 코드만 읽고 그 목록을 Coverage Notice에 표시합니다. 파일 전체가 필요하면 `detail="full"`을 쓰세요. 정의 이름을 넣은 짧은 질문에는 기본적으로 숨은 추론 없이 근거 코드를 인용해 답합니다. 계산이나 복잡한 흐름을 묻는 질문에는 `reasoning_effort="low"`를 지정하세요. `neutrino2_review_diff`는 작업 트리, 스테이징 영역 또는 커밋 범위를 검토합니다. `neutrino2_draft_patch`는 패치 초안만 작성합니다. **Coverage Notice**에서 빠진 내용을 확인하세요. `neutrino2_ask`의 대화 내역은 현재 워커 프로세스에서만 유지됩니다. [워커 스킬](adapters/skills/neutrino2-worker/SKILL.md)도 참고하세요.
 
 ## 선택 어댑터
 
 격리된 Codex에는 Codex CLI, POSIX 셸, curl과 Python 3이 필요합니다. `sh adapters/codex-isolated/codex-neutrino2 --sync`로 동기화한 뒤 같은 런처를 인자 없이 실행하거나 `exec "프로젝트 설명해 줘"`를 붙이세요. `--status`로 서버 지표를 확인합니다. 런처는 로컬 8001 포트에서 8000으로 전달하는 Responses 프록시를 시작합니다. 직접 실행하려면 `neutrino2-proxy`를 쓰고 `http://127.0.0.1:8001/_proxy_health`를 확인하세요. 인증이 없는 프록시는 루프백에서만 사용하세요.
 
-실행할 때마다 `PRIMARY_CODEX_HOME`(기본 `~/.codex`)의 호환 설정으로 격리 설정을 다시 만듭니다. 스킬, 규칙, 에이전트, 지침 파일, 훅은 심볼릭 링크로 공유하므로 편집하면 원본도 바뀝니다. 훅과 가져올 MCP 서버를 먼저 검토하세요. 기본 계정의 인증 정보와 세션은 분리됩니다. 홈 디렉터리는 신뢰하지 않도록 설정하고 에이전트를 비활성화하며 워커 자신의 MCP 등록을 제외합니다. `NEUTRINO2_CODEX_HOME`에는 별도 디렉터리의 절대 경로를, `NEUTRINO2_CODEX_EXCLUDED_MCPS`에는 추가로 제외할 서버 이름을 쉼표로 구분해 지정하세요.
+실행할 때마다 `PRIMARY_CODEX_HOME`(기본 `~/.codex`)의 호환 설정으로 격리 설정을 다시 만듭니다. 스킬, 규칙, 에이전트, 지침 파일, 훅은 심볼릭 링크로 공유하므로 편집하면 원본도 바뀝니다. 훅과 가져올 MCP 서버를 먼저 검토하세요. 기본 계정의 인증 정보와 세션은 분리됩니다. 홈 디렉터리는 신뢰하지 않도록 설정하고 에이전트를 비활성화하며 워커 자신의 MCP 등록을 제외합니다. `NEUTRINO2_CODEX_HOME`에는 별도 디렉터리의 절대 경로를, `NEUTRINO2_CODEX_EXCLUDED_MCPS`에는 추가로 제외할 서버 이름을 쉼표로 구분해 지정하세요. 기본값 `NEUTRINO2_CODEX_PROFILE=coding`은 Playwright MCP를 제외합니다. 이 도구 정의만으로 모든 프롬프트에 약 5,900토큰이 추가되기 때문입니다. 브라우저 작업에는 `browser`로 지정하세요.
 
 macOS에서 상시 구동하려면 먼저 필요 시 기동한 서버를 종료하세요. `neutrino2-kit service --print` 또는 `neutrino2-kit service install --dry-run`으로 설정을 검토합니다. 템플릿은 `~/.local/bin/fermion`을 사용합니다. `neutrino2-kit service install --reload`로 등록하고 같은 CLI의 `service status`, `service stop`, `service uninstall`로 관리합니다. 다른 운영체제에서는 해당 시스템의 서비스 관리자를 사용하세요.
 
