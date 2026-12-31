@@ -42,6 +42,12 @@ def main():
 
         for name in ("neutrino2-kit", "neutrino2-mcp", "neutrino2-proxy"):
             assert "--help" in run(name, "--help")
+        (home / "sample.py").write_text("def read_value():\n    return 42\n", encoding="utf-8")
+        brief = json.loads(run("neutrino2-kit", "brief", "-q", "What does read_value() return?", "sample.py"))
+        assert brief["mode"] == "exact" and not brief["gaps"]
+        assert brief["evidence"] == [
+            {"path": "sample.py", "lines": {"1": "def read_value():", "2": "    return 42"}}
+        ]
         for client in CLIENTS:
             output = run("neutrino2-kit", "setup", client, "--print")
             parsed = (tomllib.loads if client.startswith("codex") else json.loads)(output)

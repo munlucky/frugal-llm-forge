@@ -13,6 +13,10 @@ lifecycle, service, setup_clients, sync_config = (
 def main(argv=None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     # These commands parse their own arguments and must not pay for the others.
+    if argv[:1] == ["brief"]:
+        from .brief import main as brief_main
+
+        return brief_main(argv[1:])
     if argv[:1] == ["sync"]:
         sync_config.main(argv[1:])
         return 0
@@ -27,6 +31,7 @@ def main(argv=None) -> int:
         return 0
     parser = argparse.ArgumentParser(description="Local Neutrino-2 agent kit")
     commands = parser.add_subparsers(required=True, dest="command")
+    commands.add_parser("brief", help="Prepare source evidence before a host turn")
     setup = commands.add_parser("setup", help="Print or merge client configuration")
     setup.add_argument("client", choices=setup_clients.CLIENTS)
     mode = setup.add_mutually_exclusive_group()

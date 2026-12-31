@@ -187,3 +187,44 @@ def select(task, sources):
             items.append(item)
     names = list(dict.fromkeys(i.name for i in items))
     return _render(items), names
+
+
+def _functions(node, prefix=""):
+    if isinstance(node, _FUNCTION):
+        yield prefix + node.name, node
+    if isinstance(node, (*_FUNCTION, ast.ClassDef)):
+        prefix += node.name + "."
+    for child in ast.iter_child_nodes(node):
+        yield from _functions(child, prefix)
+
+
+def _function_mentions(question):
+    """Plain prose such as 'retry' is not enough to identify a function."""
+    for match in re.finditer(r"\b\w+(?:\.\w+)*", question):
+        token = match.group()
+        before, after = question[:match.start()], question[match.end():]
+        quoted = before.endswith("`") and after.startswith("`")
+        code_like = "." in token or "_" in token or re.search(r"[a-z][A-Z]", token)
+        if quoted or after.startswith("(") or code_like:
+            yield token
+
+
+def exact_functions(question, sources, symbol=None):
+    """Find whole definitions only. Avoid usage expansion and dependency guesses."""
+    words = {symbol} if symbol else set(_function_mentions(question))
+    matches = {}
+    for index, (path, text) in enumerate(sources, 1):
+        if not path.endswith((".py", ".pyi")):
+            continue
+        for qualified, node in _functions(ast.parse(text)):
+            name = node.name
+            if name not in words and qualified not in words:
+                continue
+            key = name if name in words else qualified
+            if key in matches:
+                raise ValueError("ambiguous function")
+            item = _Item(path, name, node, True)
+            matches[key] = (index, item.first, item.last)
+    if symbol and not matches:
+        raise ValueError("missing function")
+    return list(matches.values())
