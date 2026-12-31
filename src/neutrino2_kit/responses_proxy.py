@@ -20,10 +20,13 @@ import http.client
 import json
 import os
 import re
+from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from queue import Empty, Full, LifoQueue
 from typing import Any
 from urllib.parse import urlsplit
+
+import msgspec
 
 from . import lifecycle as _lifecycle
 
@@ -100,27 +103,47 @@ def rewrite_request_body(body: dict[str, Any]) -> tuple[dict[str, Any], dict[str
     return body, flat_to_ns
 
 
-def _restore_json(data: bytes, mapping: dict[str, tuple[str, str]]) -> bytes:
-    # JSON may spell any character using a Unicode escape, or use UTF-16/32.
-    if not mapping:
-        return data
-    if not _may_call(data):
-        return data
-    changed = False
-
-    def restore(item):
-        nonlocal changed
-        if item.get("type") == "function_call" and _restore_call(item, mapping):
-            changed = True
-        return item
-
+def _decode(data):
     try:
-        obj = json.loads(data, object_hook=restore)
+        return msgspec.json.decode(data), _encode
+    except msgspec.DecodeError:
+        # Preserve UTF-16/32, BOM and escaped lone surrogate support.
+        return json.loads(data), _stdlib_encode
+
+
+def _encode(obj):
+    try:
+        return msgspec.json.encode(obj)
+    except UnicodeEncodeError:
+        return _stdlib_encode(obj)
+
+
+def _stdlib_encode(obj):
+    return json.dumps(obj, ensure_ascii=False).encode("utf-8", "backslashreplace")
+
+
+def _rewrite_bytes(raw):
+    parsed, encode = _decode(raw)
+    if isinstance(parsed, dict):
+        tools = parsed.get("tools")
+        parsed, mapping = rewrite_request_body(parsed)
+        if mapping or tools is not parsed.get("tools"):
+            return encode(parsed), mapping
+    return raw, {}
+
+
+# Cached mappings are read-only during restoration. Bypass large prompts.
+_cached_rewrite = lru_cache(maxsize=8)(_rewrite_bytes)
+
+
+def _restore_json(data: bytes, mapping: dict[str, tuple[str, str]]) -> bytes:
+    if not mapping or not _may_call(data):
+        return data
+    try:
+        obj, encode = _decode(data)
     except ValueError:
         return data
-    if not changed:
-        return data
-    return json.dumps(obj, ensure_ascii=False).encode("utf-8", "backslashreplace")
+    return encode(obj) if _restore_tree(obj, mapping) else data
 
 
 def _restore_call(item, mapping):
@@ -133,17 +156,24 @@ def _restore_call(item, mapping):
     return False
 
 
+def _restore_tree(obj, mapping):
+    if isinstance(obj, dict):
+        changed = _restore_call(obj, mapping)
+        values = obj.values()
+    elif isinstance(obj, list):
+        changed = False
+        values = obj
+    else:
+        return False
+    for value in values:
+        if isinstance(value, (dict, list)) and _restore_tree(value, mapping):
+            changed = True
+    return changed
+
+
 def restore_namespaces(obj: Any, flat_to_ns: dict[str, tuple[str, str]]) -> Any:
-    if not flat_to_ns:
-        return obj
-    if isinstance(obj, list):
-        for item in obj:
-            restore_namespaces(item, flat_to_ns)
-    elif isinstance(obj, dict):
-        _restore_call(obj, flat_to_ns)
-        for val in obj.values():
-            if isinstance(val, (dict, list)):
-                restore_namespaces(val, flat_to_ns)
+    if flat_to_ns:
+        _restore_tree(obj, flat_to_ns)
     return obj
 
 
@@ -210,6 +240,13 @@ _FIELD_END = re.compile(rb"\r\n|\r|\n")
 
 
 def _restore_event(event, mapping):
+    # Fast path for a single data field, optionally following an event name.
+    if b"\r" not in event:
+        start = event.find(b"\n") + 1 if event.startswith(b"event:") else 0
+        if event.startswith(b"data:", start) and event.find(b"\n", start) < 0:
+            payload = event[start + 5:].removeprefix(b" ")
+            restored = _restore_json(payload, mapping)
+            return event if restored is payload else event[:start] + b"data: " + restored
     fields = _FIELD_END.split(event)
     indices = [i for i, field in enumerate(fields) if field.startswith(b"data:")]
     if indices:
@@ -232,12 +269,28 @@ def _restore_events(block, mapping):
         stripped = block.replace(b"\r\n", b"")
         separator = None if b"\r" in stripped or b"\n" in stripped else b"\r\n\r\n"
     if separator:
-        # Most events are text deltas. Split in C, decode only candidates.
-        events = block.split(separator)
-        for i, event in enumerate(events):
-            if _may_call(event):
-                events[i] = _restore_event(event, mapping)
-        return separator.join(events)
+        # Jump between candidate events instead of copying every text delta.
+        start = 0
+        output = bytearray()
+        token = b'"function_call"'
+        call = block.find(token)
+        escape = block.find(b"\\u") if b"\\" in block else -1
+        while call >= 0 or escape >= 0:
+            pos = call if escape < 0 or 0 <= call < escape else escape
+            left = block.rfind(separator, start, pos)
+            left = start if left < 0 else left + len(separator)
+            right = block.find(separator, pos)
+            if right < 0:
+                right = len(block)
+            output.extend(block[start:left])
+            output.extend(_restore_event(block[left:right], mapping))
+            start = right
+            if 0 <= call < right:
+                call = block.find(token, start)
+            if 0 <= escape < right:
+                escape = block.find(b"\\u", start)
+        output.extend(block[start:])
+        return bytes(output)
     output = bytearray()
     start = 0
     for boundary in _EVENT_END.finditer(block):
@@ -309,7 +362,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
 
     def _forward(self, method: str) -> None:
         path = self.path
-        parsed_path = urlsplit(path).path
+        parsed_path = path if path == "/v1/responses" else urlsplit(path).path
 
         local = (
             UPSTREAM_HOST in ("127.0.0.1", "localhost")
@@ -324,12 +377,8 @@ class ProxyHandler(BaseHTTPRequestHandler):
         is_responses = method == "POST" and parsed_path.rstrip("/") == "/v1/responses"
         if is_responses and raw_body:
             try:
-                parsed = json.loads(raw_body.decode("utf-8"))
-                if isinstance(parsed, dict):
-                    original_tools = parsed.get("tools")
-                    parsed, flat_to_ns = rewrite_request_body(parsed)
-                    if flat_to_ns or original_tools is not parsed.get("tools"):
-                        raw_body = json.dumps(parsed, ensure_ascii=False).encode("utf-8", "backslashreplace")
+                rewrite = _cached_rewrite if len(raw_body) <= 512 * 1024 else _rewrite_bytes
+                raw_body, flat_to_ns = rewrite(raw_body)
             except ValueError as exc:
                 err = json.dumps({"error": {"message": f"proxy parse error: {exc}"}}).encode("utf-8")
                 self.send_response(400)
@@ -342,7 +391,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
         fwd_headers: dict[str, str] = {}
         for k, v in self.headers.items():
             kl = k.lower()
-            if kl in ("host", "content-length", "connection", "transfer-encoding", "accept-encoding"):
+            if kl in {"host", "content-length", "connection", "transfer-encoding", "accept-encoding"}:
                 continue
             fwd_headers[k] = v
         fwd_headers["Host"] = f"{UPSTREAM_HOST}:{UPSTREAM_PORT}"
@@ -353,14 +402,14 @@ class ProxyHandler(BaseHTTPRequestHandler):
         started = False
         try:
             key, conn, resp, ctype, data = _exchange(method, path, raw_body, fwd_headers, local)
-            if data is None:
-                started = True
-                self.send_response(resp.status)
-                for k, v in resp.getheaders():
-                    kl = k.lower()
-                    if kl in ("content-length", "transfer-encoding", "connection"):
-                        continue
+            if data and is_responses and flat_to_ns and "application/json" in ctype:
+                data = _restore_json(data, flat_to_ns)
+            started = True
+            self.send_response(resp.status)
+            for k, v in resp.getheaders():
+                if k.lower() not in {"content-length", "transfer-encoding", "connection"}:
                     self.send_header(k, v)
+            if data is None:
                 self.send_header("Cache-Control", "no-cache")
                 self.send_header("Connection", "close")
                 self.end_headers()
@@ -374,15 +423,6 @@ class ProxyHandler(BaseHTTPRequestHandler):
 
                 _forward_sse(resp, send_chunk, flat_to_ns)
             else:
-                if is_responses and flat_to_ns and "application/json" in ctype and data:
-                    data = _restore_json(data, flat_to_ns)
-                started = True
-                self.send_response(resp.status)
-                for k, v in resp.getheaders():
-                    kl = k.lower()
-                    if kl in ("content-length", "transfer-encoding", "connection"):
-                        continue
-                    self.send_header(k, v)
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
                 if data:

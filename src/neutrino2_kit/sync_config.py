@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import stat
+import sys
 import tomllib
 from functools import lru_cache
 from pathlib import Path
@@ -110,6 +111,64 @@ def _is_home(path, home, home_stat):
     except OSError:
         pass
     return Path(path).expanduser().resolve() == home
+
+
+@lru_cache(maxsize=1)
+def _project_groups(paths):
+    # Group only literal siblings. No filesystem state survives a sync.
+    groups = {}
+    for path in paths:
+        parent, name = os.path.split(path)
+        if not parent or name in ("", ".", "..") or path.startswith("~") or ".." in parent.split(os.sep):
+            parent = None
+        groups.setdefault(parent, []).append((path, name))
+    return groups
+
+
+def _alias_candidates(parent, entries, home_stat):
+    if not parent or len(entries) < 8 or os.name != "posix":
+        return entries
+    try:
+        children = os.scandir(parent)
+    except (FileNotFoundError, NotADirectoryError):
+        return ()
+    except OSError:
+        return entries
+
+    # Directory entries describe links themselves, not their targets.
+    # Follow links and recheck alternate spellings whenever an alias is possible.
+    ordinary = set()
+    possible_alias = False
+    try:
+        with children:
+            for index, child in enumerate(children):
+                if index >= 2 * len(entries):
+                    return entries
+                # On Linux a bind mount can hide the inode returned by readdir.
+                # Keep stat-based identity checks for those directory entries.
+                if (
+                    (sys.platform != "darwin" and child.is_dir(follow_symlinks=False))
+                    or child.is_symlink()
+                    or child.inode() == home_stat.st_ino
+                ):
+                    possible_alias = True
+                else:
+                    ordinary.add(child.name)
+    except OSError:
+        return entries
+    if not possible_alias:
+        return ()
+    return ((path, name) for path, name in entries if name not in ordinary)
+
+
+def _home_aliases(projects, home, home_stat):
+    home_name = str(home)
+    if home_name in projects:
+        yield home_name
+    for parent, entries in _project_groups(tuple(projects)).items():
+        for path, _ in _alias_candidates(parent, entries, home_stat):
+            if path != home_name and _is_home(path, home, home_stat):
+                yield path
 
 
 @lru_cache(maxsize=1)
@@ -233,8 +292,7 @@ def sync_config(force=False, include_mcp=False):
         except OSError:
             aliases = frozenset(k for k in projects if Path(k).expanduser().resolve() == home)
         else:
-            home_name = str(home)
-            aliases = frozenset(k for k in projects if k == home_name or _is_home(k, home, home_stat))
+            aliases = frozenset(_home_aliases(projects, home, home_stat))
     text, trusted_count = _render(original, str(src), str(dst), str(home), _port(), servers, aliases)
     if not dst.is_dir():
         dst.mkdir(parents=True, exist_ok=True)
