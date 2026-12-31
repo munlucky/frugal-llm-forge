@@ -1,4 +1,5 @@
 import asyncio
+import threading
 from unittest.mock import MagicMock
 
 import pytest
@@ -71,3 +72,30 @@ def test_session_history(monkeypatch):
         asyncio.run(worker.neutrino2_ask(prompt=prompt, session_id="demo"))
     messages = invoke.call_args.args[0]
     assert [item["content"] for item in messages[-3:]] == ["first", "answer", "second"]
+
+
+@pytest.mark.parametrize(
+    "error, attempts",
+    [(TimeoutError("timed out"), 1), (ConnectionResetError("reset"), 2)],
+)
+def test_retry_skips_timeout(monkeypatch, tmp_path, error, attempts):
+    monkeypatch.setattr(worker, "LOCK_PATH", tmp_path / "lock")
+    monkeypatch.setattr(worker, "NEUTRINO2_BASE_URL", "http://127.0.0.1:8000/v1")
+    monkeypatch.setattr(worker, "_clients", threading.local())
+    monkeypatch.setattr(worker, "_lifecycle", MagicMock())
+    monkeypatch.setattr(worker, "getproxies_environment", dict)
+    connection = MagicMock()
+    connection.return_value.getresponse.side_effect = error
+    monkeypatch.setattr(worker.http.client, "HTTPConnection", connection)
+    assert worker._call_neutrino2_sync([]).startswith("ERROR: Backend request failed")
+    assert connection.return_value.request.call_count == attempts
+    assert connection.return_value.close.call_count == attempts
+
+
+def test_httpx_timeout_is_not_retried(monkeypatch):
+    monkeypatch.setattr(worker, "_clients", threading.local())
+    monkeypatch.setattr(worker.httpx, "Client", MagicMock())
+    operation = MagicMock(side_effect=worker.httpx.ReadTimeout("timed out"))
+    with pytest.raises(worker.httpx.ReadTimeout):
+        worker._client_request(operation, 1, False)
+    operation.assert_called_once()

@@ -185,10 +185,11 @@ def _exchange(method, path, body, headers, local):
             ctype = resp.getheader("Content-Type", "").lower()
             data = None if "text/event-stream" in ctype else resp.read()
             return key, conn, resp, ctype, data
-        except (OSError, http.client.HTTPException):
+        except (OSError, http.client.HTTPException) as exc:
             conn.close()
             conn = None
-            if attempt:
+            # The server may still be generating after a timeout. Never submit it twice.
+            if attempt or isinstance(exc, TimeoutError):
                 raise
 
 

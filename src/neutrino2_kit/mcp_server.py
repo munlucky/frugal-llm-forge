@@ -48,7 +48,7 @@ NEUTRINO2_MODEL = os.environ.get("NEUTRINO2_MODEL", "neutrino-2")
 NEUTRINO2_API_KEY = os.environ.get("NEUTRINO2_API_KEY", "fermion-local")
 LOCK_PATH = Path(os.environ.get("NEUTRINO2_LOCK_PATH", Path(gettempdir()) / "neutrino2_worker.lock"))
 LOCK_TIMEOUT_SEC = float(os.environ.get("NEUTRINO2_LOCK_TIMEOUT_SEC", "120"))
-DEFAULT_TIMEOUT_SEC = float(os.environ.get("NEUTRINO2_TIMEOUT_SEC", "240"))
+DEFAULT_TIMEOUT_SEC = float(os.environ.get("NEUTRINO2_TIMEOUT_SEC", "600"))
 MAX_CONTEXT_TOKENS = int(os.environ.get("NEUTRINO2_MAX_CONTEXT_TOKENS", "131072"))
 CHARS_PER_TOKEN_EST = 3.0  # Conservative estimate (code + line numbers + CJK)
 
@@ -377,6 +377,8 @@ class _LocalClient:
                     response.status, content=body, headers=response.getheaders(),
                     request=httpx.Request(method, url),
                 )
+        except TimeoutError as exc:
+            raise httpx.TimeoutException(str(exc)) from exc
         except (OSError, http.client.HTTPException) as exc:
             raise httpx.RequestError(str(exc)) from exc
 
@@ -424,8 +426,9 @@ def _client_request(operation, timeout, wake):
         except httpx.HTTPStatusError as exc:
             if attempt or not wake or exc.response.status_code not in (502, 503, 504):
                 raise
-        except (httpx.RequestError, OSError):
-            if attempt:
+        except (httpx.RequestError, OSError) as exc:
+            # The server may still be generating after a timeout. Never submit it twice.
+            if attempt or isinstance(exc, (httpx.TimeoutException, TimeoutError)):
                 _clients.key = None
                 _clients.stack.close()
                 raise

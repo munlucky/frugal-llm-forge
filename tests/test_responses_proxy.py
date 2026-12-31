@@ -1,5 +1,6 @@
 import io
 import json
+from queue import LifoQueue
 from unittest.mock import MagicMock
 
 import pytest
@@ -64,3 +65,18 @@ def test_roundtrip(monkeypatch, stream):
         assert result.endswith(b"\n\ndata: [DONE]\n")
         result = result.splitlines()[0][6:]
     assert json.loads(result)["output"] == request()["input"]
+
+
+@pytest.mark.parametrize(
+    "error, attempts",
+    [(TimeoutError("timed out"), 1), (ConnectionResetError("reset"), 2)],
+)
+def test_retry_skips_timeout(monkeypatch, error, attempts):
+    monkeypatch.setattr(proxy, "_idle_connections", LifoQueue(maxsize=8))
+    connection = MagicMock()
+    connection.return_value.getresponse.side_effect = error
+    monkeypatch.setattr(proxy.http.client, "HTTPConnection", connection)
+    with pytest.raises(type(error)):
+        proxy._exchange("POST", "/v1/responses", b"{}", {}, False)
+    assert connection.return_value.request.call_count == attempts
+    assert connection.return_value.close.call_count == attempts
