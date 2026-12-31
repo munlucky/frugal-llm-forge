@@ -2,25 +2,22 @@
 
 from __future__ import annotations
 
-import http.client
 import json
 import os
-import shutil
-import subprocess
 import sys
 import time
-import urllib.request
 from pathlib import Path
-from tempfile import gettempdir
-from uuid import uuid4
 
+from .lazy import Lazy, gettempdir, which
 from .locking import file_lock
+
+http, shutil, subprocess, urllib = map(Lazy, ("http", "shutil", "subprocess", "urllib"))
 
 HOST = os.environ.get("NEUTRINO2_HOST", "127.0.0.1")
 PORT = int(os.environ.get("NEUTRINO2_PORT", "8000"))
 HEALTH_URL = f"http://{HOST}:{PORT}/health"
 FERMION_BIN = os.path.expanduser(
-    os.environ.get("FERMION_BIN") or shutil.which("fermion") or "~/.local/bin/fermion"
+    os.environ.get("FERMION_BIN") or which("fermion") or "~/.local/bin/fermion"
 )
 LOG_PATH = Path.home() / ".fermion/logs/neutrino2-serve.log"
 STATE = Path(gettempdir()) / f"neutrino2-{PORT}"
@@ -142,6 +139,8 @@ def ensure_running(startup_timeout: float = 45.0) -> dict:
             else {"start_new_session": True}
         )
         with LOG_PATH.open("a", encoding="utf-8") as log:
+            from uuid import uuid4
+
             proc = subprocess.Popen(
                 [sys.executable, "-m", "neutrino2_kit.lifecycle", "--watchdog", uuid4().hex],
                 stdin=subprocess.DEVNULL,

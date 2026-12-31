@@ -11,7 +11,10 @@ if [ -L "$SELF" ]; then
         *)  SELF="$(dirname -- "$SELF")/$TARGET" ;;
     esac
 fi
-ROOT=$(CDPATH= cd -- "$(dirname -- "$SELF")" && pwd -P)
+case "$SELF" in
+    */*) ROOT=${SELF%/*}/ ;;
+    *)   ROOT=./ ;;
+esac
 export CODEX_HOME="${NEUTRINO2_CODEX_HOME:-$HOME/.fermion/codex-home}"
 export NEUTRINO2_CODEX_HOME="$CODEX_HOME"
 CODEX_BIN=${CODEX_BIN:-codex}
@@ -24,7 +27,29 @@ KIT=${NEUTRINO2_KIT:-neutrino2-kit}
 if [ "${1:-}" = "--sync" ]; then
     exec "$KIT" sync --force
 fi
-"$KIT" sync --quiet
+
+# Metadata, help and status need a current config but no running backend.
+mode=run
+case "${1:-}" in
+    -h|--help|-V|--version|help|version|--status) mode=sync ;;
+    exec) case "${2:-}" in -h|--help) mode=sync ;; esac ;;
+esac
+
+# One small process re-observes everything the last sync depended on, then probes both
+# services. 0: all ready. 10: config is current. Otherwise nothing is known.
+RECEIPT="$CODEX_HOME/.launch-receipt"
+proven=1
+if [ -f "$RECEIPT" ] && [ -x /usr/bin/perl ]; then
+    proven=0
+    /usr/bin/perl "${ROOT}launch-check.pl" "$RECEIPT" "$mode" "$KIT" "$PY_BIN" \
+        "$HEALTH_URL" "$PROXY_PORT" 2>/dev/null || proven=$?
+fi
+case "$proven" in
+    0|10) ;;
+    *)
+        NEUTRINO2_LAUNCH_KIT=$KIT NEUTRINO2_LAUNCH_PYTHON=$PY_BIN \
+            NEUTRINO2_LAUNCH_PYTHONPATH=${PYTHONPATH:-} "$KIT" sync --quiet ;;
+esac
 
 check_health() {
     "$PY_BIN" - "$HEALTH_URL" <<'PY'
@@ -82,6 +107,7 @@ if [ "${1:-}" = "exec" ]; then
     esac
 fi
 
+if [ "$proven" != 0 ]; then
 state=$(check_health)
 case "$state" in
     READY)
@@ -113,9 +139,10 @@ if ! curl --noproxy '*' --fail --silent --max-time 2 "$PROXY_HEALTH_URL" >/dev/n
         exit 69
     fi
 fi
+fi
 
 # Allow non-Git exec only when invoked from this launcher root itself.
-if [ "${1:-}" = "exec" ] && [ "$(pwd -P)" = "$ROOT" ]; then
+if [ "${1:-}" = "exec" ] && [ . -ef "$ROOT" ]; then
     has_skip=0
     for arg in "$@"; do
         if [ "$arg" = "--skip-git-repo-check" ]; then

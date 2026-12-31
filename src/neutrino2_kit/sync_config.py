@@ -360,23 +360,7 @@ def sync_config(force=False, include_mcp=False):
             original = f.read()
     except FileNotFoundError:
         original = ""
-    data, checks = _parse(original)
-    excluded = {"neutrino2-worker", "node_repl", "computer-use"}
-    excluded.update(x.strip() for x in os.getenv("NEUTRINO2_CODEX_EXCLUDED_MCPS", "").split(","))
-    servers = tuple(
-        name for name, paths in checks.items()
-        if name not in excluded and not any(map(_missing, paths))
-    )
-    projects = data.get("projects", {})
-    aliases = frozenset()
-    if projects:
-        try:
-            home_stat = home.stat()
-        except OSError:
-            aliases = frozenset(k for k in projects if Path(k).expanduser().resolve() == home)
-        else:
-            aliases = frozenset(_home_aliases(projects, home, home_stat))
-    text, trusted_count = _render(original, str(src), str(dst), str(home), _port(), servers, aliases)
+    data, servers, text, trusted_count, _ = _evaluate(original, src, home, dst)
     linked = _sync_links(src, dst, links)
     changed = _sync_file(output, text)
     if not profile_path.exists():
@@ -396,6 +380,32 @@ def sync_config(force=False, include_mcp=False):
     }
 
 
+def _excluded():
+    excluded = {"neutrino2-worker", "node_repl", "computer-use"}
+    excluded.update(x.strip() for x in os.getenv("NEUTRINO2_CODEX_EXCLUDED_MCPS", "").split(","))
+    return excluded
+
+
+def _evaluate(original, src, home, dst):
+    data, checks = _parse(original)
+    excluded = _excluded()
+    servers = tuple(
+        name for name, paths in checks.items()
+        if name not in excluded and not any(map(_missing, paths))
+    )
+    projects = data.get("projects", {})
+    aliases = frozenset()
+    if projects:
+        try:
+            home_stat = home.stat()
+        except OSError:
+            aliases = frozenset(k for k in projects if Path(k).expanduser().resolve() == home)
+        else:
+            aliases = frozenset(_home_aliases(projects, home, home_stat))
+    text, trusted_count = _render(original, str(src), str(dst), str(home), _port(), servers, aliases)
+    return data, servers, text, trusted_count, aliases
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--force", action="store_true")
@@ -405,6 +415,10 @@ def main(argv=None):
     result = sync_config(args.force, args.include_mcp)
     if not args.quiet:
         print(json.dumps(result, indent=2))
+    elif os.name == "posix" and os.getenv("NEUTRINO2_LAUNCH_KIT"):
+        from .launch_receipt import write_receipt
+
+        write_receipt()
 
 
 if __name__ == "__main__":

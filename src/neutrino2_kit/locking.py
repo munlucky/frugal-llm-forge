@@ -3,8 +3,6 @@
 import os
 from pathlib import Path
 
-from filelock import FileLock, Timeout
-
 if os.name == "posix":
     import fcntl
     import threading
@@ -47,6 +45,8 @@ if os.name == "posix":
                         os.close(fd)
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
+                    from filelock import Timeout
+
                     raise Timeout(self.path)
                 time.sleep(min(remaining, 0.05))
 
@@ -68,4 +68,6 @@ def file_lock(path: Path, timeout_sec: float = 120):
     timeout = max(0, timeout_sec)
     if os.name == "posix":
         return _PosixLock(path, timeout)
+    from filelock import FileLock
+
     return FileLock(path, timeout=timeout)

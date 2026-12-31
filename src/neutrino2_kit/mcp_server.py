@@ -12,35 +12,32 @@ to local Neutrino-2:
 
 from __future__ import annotations
 
-import argparse
-import ast
-import asyncio
-import hashlib
-import http.client
 import json as _json
 import math
 import os
 import re
-import socket
 import stat
-import subprocess
+import sys
 import threading
 import time
 from collections import deque
 from contextlib import ExitStack
-from copy import copy
 from functools import lru_cache
 from pathlib import Path
-from tempfile import gettempdir
-from typing import Any, Literal
 from urllib.parse import urlsplit
 
-import httpx
-import msgspec
-from mcp.server.mcpserver import MCPServer
-
 from . import lifecycle as _lifecycle
+from .lazy import Lazy, gettempdir
 from .locking import file_lock
+
+TYPE_CHECKING = False
+if TYPE_CHECKING:
+    from typing import Any, Literal
+
+# A session needs these only for particular tools or failures.
+argparse, ast, asyncio, hashlib, http, httpx, socket, subprocess = map(
+    Lazy, ("argparse", "ast", "asyncio", "hashlib", "http", "httpx", "socket", "subprocess")
+)
 
 NEUTRINO2_BASE_URL = os.environ.get("NEUTRINO2_BASE_URL", "http://127.0.0.1:8000/v1").rstrip("/")
 NEUTRINO2_HEALTH_URL = os.environ.get(
@@ -57,16 +54,57 @@ DEFAULT_TIMEOUT_SEC = float(os.environ.get("NEUTRINO2_TIMEOUT_SEC", "600"))
 MAX_CONTEXT_TOKENS = int(os.environ.get("NEUTRINO2_MAX_CONTEXT_TOKENS", "131072"))
 CHARS_PER_TOKEN_EST = 3.0  # Conservative estimate (code + line numbers + CJK)
 
-_SAFE_GIT_REF_RE = re.compile(r"^[A-Za-z0-9._/@^~-]+$")
+_SAFE_GIT_REF = r"^[A-Za-z0-9._/@^~-]+$"
 _BLOCKED_DIR_NAMES = {".ssh", ".aws", ".gnupg", ".kube"}
+# Compiled on first use. The re module keeps the compiled forms.
 _BLOCKED_FILE_PATTERNS = (
-    re.compile(r"^\.env($|\.)", re.IGNORECASE),
-    re.compile(r"(^|[._-])(id_rsa|id_ed25519|id_ecdsa|id_dsa)($|\.)", re.IGNORECASE),
-    re.compile(r"\.(pem|key|p12|pfx|jks)$", re.IGNORECASE),
-    re.compile(r"(credentials|secrets?)\.(json|ya?ml|toml|ini|txt)$", re.IGNORECASE),
+    r"^\.env($|\.)",
+    r"(^|[._-])(id_rsa|id_ed25519|id_ecdsa|id_dsa)($|\.)",
+    r"\.(pem|key|p12|pfx|jks)$",
+    r"(credentials|secrets?)\.(json|ya?ml|toml|ini|txt)$",
 )
 
-mcp = MCPServer("neutrino2-worker")
+SERVER_NAME = "neutrino2-worker"
+_TOOLS = []
+
+
+def _tool(fn):
+    _TOOLS.append(fn)
+    return fn
+
+
+_mcp_lock = threading.Lock()
+
+
+def __getattr__(name):
+    """Build the SDK server on first use. mcp_fast answers the common session without it."""
+    if name != "mcp":
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    with _mcp_lock:
+        if "mcp" not in globals():
+            import typing
+
+            from mcp.server.mcpserver import MCPServer
+
+            # The SDK evaluates the tools' annotations in this namespace.
+            globals().update(Any=typing.Any, Literal=typing.Literal)
+            server = MCPServer(SERVER_NAME)
+            for fn in _TOOLS:
+                server.tool()(fn)
+            globals()["mcp"] = server
+    return globals()["mcp"]
+
+
+_job = threading.local()
+
+
+async def _in_thread(fn, *args):
+    # mcp_fast already runs tools on worker threads and has no event loop.
+    call = getattr(_job, "call", None)
+    if call is not None:
+        return call(fn, *args)
+    return await asyncio.to_thread(fn, *args)
+
 
 # In-process multi-turn session history (keyed by session_id; scoped to this stdio process only)
 _SESSIONS: dict[str, deque[dict[str, str]]] = {}
@@ -115,7 +153,7 @@ def _is_sensitive_path(resolved: Path) -> str | None:
             return f"Blocked sensitive directory '{part}'"
     name = resolved.name
     for pat in _BLOCKED_FILE_PATTERNS:
-        if pat.search(name):
+        if re.search(pat, name, re.IGNORECASE):
             return f"Blocked sensitive filename '{name}'"
     return None
 
@@ -208,7 +246,7 @@ def _format_block(path, text, truncated, numbered, line_count, suffix=""):
     return f"{header}\n{numbered}", notice
 
 
-_DECLARATION = re.compile(
+_DECLARATION = (
     r"^\s*(?:(?:export|default|public|private|protected|static|abstract|async|pub|inline|final)\s+)*"
     r"(?:(?:class|interface|enum|struct|type|trait|impl|fn|func|function|def|const|let|var|record|module)\s+"
     r"|(?!(?:return|throw|if|for|while|switch|catch)\b)(?:[\w:*<>,&?\[\]]+\s+)*[\w$]+\s*\([^;]*\)\s*(?:[:{]|$)"
@@ -217,6 +255,8 @@ _DECLARATION = re.compile(
 
 
 def _python_signatures(scope, indent=""):
+    from copy import copy
+
     doc = ast.get_docstring(scope, clean=False)
     if doc is not None:
         yield f"{scope.body[0].lineno}: {indent}{doc!r}"
@@ -249,7 +289,7 @@ def _skeleton_block(path, text, truncated):
     if outline is None:
         outline = "\n".join(
             f"{i}: {line.split('{', 1)[0].rstrip()}"
-            for i, line in enumerate(lines, 1) if _DECLARATION.match(line)
+            for i, line in enumerate(lines, 1) if re.match(_DECLARATION, line)
         )
     return _format_block(path, text, truncated, outline or "(no declarations found)", len(lines), " [SKELETON]")
 
@@ -349,7 +389,7 @@ def _validate_git_ref(ref: str, label: str) -> str | None:
         return f"{label} cannot be empty."
     if cleaned.startswith("-"):
         return f"Invalid {label} '{cleaned}': refs cannot start with '-'."
-    if not _SAFE_GIT_REF_RE.match(cleaned):
+    if not re.match(_SAFE_GIT_REF, cleaned):
         return f"Invalid {label} '{cleaned}': contains disallowed characters."
     return None
 
@@ -405,8 +445,37 @@ def _format_coverage_footer(
 
 
 _clients = threading.local()
-_DEFAULT_HTTPX_CLIENT = httpx.Client
-_DEFAULT_CONNECTION = http.client.HTTPConnection
+
+
+def _stock(package, name, cls):
+    """Tell whether a transport class is the original, without importing it to find out."""
+    if isinstance(package, Lazy) and name not in sys.modules:
+        return True
+    value = getattr(package.client if name == "http.client" else package, cls)
+    return isinstance(value, type) and (value.__module__, value.__name__) == (name, cls)
+
+
+def _stock_httpx():
+    return _stock(httpx, "httpx", "Client")
+
+
+def _stock_connection():
+    return _stock(http, "http.client", "HTTPConnection")
+
+
+class _LocalError(Exception):
+    """httpx.RequestError for a process that has not needed httpx yet."""
+
+
+class _LocalTimeout(_LocalError):
+    pass
+
+
+def _transport_error(exc):
+    timeout = isinstance(exc, TimeoutError)
+    if "httpx" in sys.modules:
+        return (httpx.TimeoutException if timeout else httpx.RequestError)(str(exc))
+    return (_LocalTimeout if timeout else _LocalError)(str(exc))
 
 
 def getproxies_environment():
@@ -424,7 +493,7 @@ def _direct_origin(url):
     if (
         parsed.scheme == "http" and parsed.hostname in ("localhost", "127.0.0.1", "::1")
         and parsed.username is None and url.isascii() and not parsed.query and not parsed.fragment
-        and not re.search(r"[\x00-\x20\x7f]", url)
+        and url.isprintable() and " " not in url
     ):
         return parsed.netloc
     return None
@@ -439,10 +508,7 @@ class _LocalResponse:
         return self
 
     def json(self):
-        try:
-            return msgspec.json.decode(self.body)
-        except msgspec.DecodeError:
-            return _json.loads(self.body)
+        return _json.loads(self.body)
 
 
 class _LocalClient:
@@ -450,11 +516,12 @@ class _LocalClient:
         self.origin = origin
         self.timeout = timeout
         parsed = urlsplit("//" + origin)
-        self.address = parsed.hostname, parsed.port or 80
+        # Bytes skip the import of the IDNA codec.
+        self.address = parsed.hostname.encode(), parsed.port or 80
         self.sock = self.reader = None
         # Respect instrumented HTTPConnection implementations.
         self.connection = None
-        if http.client.HTTPConnection is not _DEFAULT_CONNECTION:
+        if not _stock_connection():
             self.connection = http.client.HTTPConnection(origin, timeout=timeout)
 
     def close(self):
@@ -544,10 +611,10 @@ class _LocalClient:
                 self.reader = self.sock.makefile("rb")
             self.sock.sendall((head + "\r\n").encode("ascii") + (body or b""))
             return self._receive(method, url)
-        except TimeoutError as exc:
-            raise httpx.TimeoutException(str(exc)) from exc
-        except (OSError, http.client.HTTPException) as exc:
-            raise httpx.RequestError(str(exc)) from exc
+        except OSError as exc:
+            raise _transport_error(exc) from exc
+        except http.client.HTTPException as exc:
+            raise _transport_error(exc) from exc
 
     def get(self, url):
         if _direct_origin(url) != self.origin:
@@ -559,17 +626,29 @@ class _LocalClient:
     def post(self, url, *, json, headers):
         if not math.isfinite(json.get("temperature", 0.0)):
             raise ValueError("Out of range float values are not JSON compliant")
-        body = msgspec.json.encode(json)
+        body = _json.dumps(json, ensure_ascii=False, separators=(",", ":")).encode()
         return self._request("POST", url, body, headers)
+
+
+def _give_up(exc, final):
+    # The server may still be generating after a timeout. Never submit it twice.
+    if final:
+        _clients.key = None
+        _clients.stack.close()
+        raise exc
 
 
 def _client_request(operation, timeout, wake):
     # Each worker thread owns its context. Drop failed clients before retrying.
     proxies = getproxies_environment()
     origin = None
-    if httpx.Client is _DEFAULT_HTTPX_CLIENT and not proxies:
+    stock_httpx, stock_connection = _stock_httpx(), _stock_connection()
+    if stock_httpx and not proxies:
         origin = _direct_origin(NEUTRINO2_BASE_URL)
-    key = (os.getpid(), httpx.Client, http.client.HTTPConnection, NEUTRINO2_BASE_URL, timeout, wake, proxies)
+    key = (
+        os.getpid(), stock_httpx or httpx.Client, stock_connection or http.client.HTTPConnection,
+        NEUTRINO2_BASE_URL, timeout, wake, proxies,
+    )
     for attempt in range(2):
         if getattr(_clients, "key", None) != key:
             if hasattr(_clients, "stack"):
@@ -592,17 +671,18 @@ def _client_request(operation, timeout, wake):
             result = operation(_clients.client)
             if not (wake and not attempt and getattr(result, "status_code", None) in (502, 503, 504)):
                 return result
+        except (_LocalError, OSError) as exc:
+            _give_up(exc, attempt or isinstance(exc, (_LocalTimeout, TimeoutError)))
+            # Spend the existing transport retry on httpx if the raw socket failed.
+            # A refused connection is no parser problem, so it does not need httpx.
+            if stock_connection and not isinstance(exc.__cause__, ConnectionRefusedError):
+                origin = None
         except httpx.HTTPStatusError as exc:
             if attempt or not wake or exc.response.status_code not in (502, 503, 504):
                 raise
-        except (httpx.RequestError, OSError) as exc:
-            # The server may still be generating after a timeout. Never submit it twice.
-            if attempt or isinstance(exc, (httpx.TimeoutException, TimeoutError)):
-                _clients.key = None
-                _clients.stack.close()
-                raise
-            # Spend the existing transport retry on httpx if the raw socket failed.
-            if origin and http.client.HTTPConnection is _DEFAULT_CONNECTION:
+        except httpx.RequestError as exc:
+            _give_up(exc, attempt or isinstance(exc, httpx.TimeoutException))
+            if stock_connection:
                 origin = None
         _clients.key = None
         _clients.stack.close()
@@ -659,7 +739,12 @@ def _warm_prefix(client, payload, headers):
             # Only this explicit no-prefill result permits a second probe.
             if result.get("warmed") or "sys_prefix_below_threshold" not in result.values():
                 break
-    except (httpx.HTTPError, OSError, ValueError, TypeError, AttributeError, RuntimeError):
+    except (_LocalTimeout, TimeoutError):
+        raise  # The server may still be busy with it. Do not queue the completion behind it.
+    except Exception as exc:
+        expected = (_LocalError, OSError, ValueError, TypeError, AttributeError, RuntimeError)
+        if isinstance(exc, httpx.TimeoutException) or not isinstance(exc, (*expected, httpx.HTTPError)):
+            raise
         if isinstance(client, _LocalClient):
             client.close()
 
@@ -696,7 +781,7 @@ def _call_neutrino2_sync(
             local = _uses_local_server()
 
             def complete(client):
-                if local and httpx.Client is _DEFAULT_HTTPX_CLIENT:
+                if local and _stock_httpx():
                     _warm_prefix(client, payload, headers)
                 return client.post(f"{NEUTRINO2_BASE_URL}/chat/completions", json=payload, headers=headers)
 
@@ -709,6 +794,8 @@ def _call_neutrino2_sync(
         return f"ERROR: {exc}"
     except (RuntimeError, OSError) as exc:
         return f"ERROR: Failed to auto-start local Neutrino-2: {exc}"
+    except _LocalError as exc:
+        return f"ERROR: Backend request failed at {NEUTRINO2_BASE_URL}: {exc}"
     except httpx.HTTPStatusError as exc:
         body = (exc.response.text or "")[:500]
         return f"ERROR: Backend HTTP {exc.response.status_code} at {NEUTRINO2_BASE_URL}: {body}"
@@ -736,7 +823,7 @@ def _call_neutrino2_sync(
     )
 
 
-@mcp.tool()
+@_tool
 async def neutrino2_health(auto_wake: bool = False) -> str:
     """Check local Neutrino-2 server status (awake vs on-demand sleeping), KV mode, memory footprint, and 131K capacity."""
 
@@ -748,10 +835,18 @@ async def neutrino2_health(auto_wake: bool = False) -> str:
         mr.raise_for_status()
         return h, [m.get("id") for m in mr.json().get("data", [])]
 
+    def _unreachable(exc):
+        expected = (_LocalError, OSError, RuntimeError, ValueError, AttributeError, TypeError)
+        if isinstance(exc, expected):
+            return True
+        return isinstance(exc, httpx.HTTPError)
+
     def _check() -> str:
         try:
             h, models = _client_request(_probe, 3.0, auto_wake and _uses_local_server())
-        except (httpx.HTTPError, OSError, RuntimeError, ValueError, AttributeError, TypeError):
+        except Exception as exc:
+            if not _unreachable(exc):
+                raise
             if _uses_local_server() and Path(_lifecycle.FERMION_BIN).exists():
                 return (
                     f"SLEEPING (ON-DEMAND READY): local Neutrino-2 is currently idle/stopped to save ~6-7 GB RAM.\n"
@@ -770,10 +865,10 @@ async def neutrino2_health(auto_wake: bool = False) -> str:
             f"Auto-stop idle: {_lifecycle.IDLE_STOP_SEC // 60} min"
         )
 
-    return await asyncio.to_thread(_check)
+    return await _in_thread(_check)
 
 
-@mcp.tool()
+@_tool
 async def neutrino2_analyze_files(
     paths: list[str],
     task: str,
@@ -809,7 +904,7 @@ async def neutrino2_analyze_files(
         system += " Only declarations are shown. Do not infer implementation details."
     messages = _bundle_messages(system, "Source Files", bundle, f"Task:\n{task}")
 
-    reply = await asyncio.to_thread(
+    reply = await _in_thread(
         _call_neutrino2_sync,
         messages,
         reasoning_effort,
@@ -818,7 +913,7 @@ async def neutrino2_analyze_files(
     return reply + _format_coverage_footer(truncated, skipped, warnings)
 
 
-@mcp.tool()
+@_tool
 async def neutrino2_review_diff(
     repo_path: str,
     mode: Literal["working_tree", "staged", "range"] = "working_tree",
@@ -880,7 +975,7 @@ async def neutrino2_review_diff(
 
     budget = _compute_input_char_budget(max_tokens, extra_reserved_chars=len(focus) + 2000)
     try:
-        diff_text, was_truncated, unreviewed_files = await asyncio.to_thread(
+        diff_text, was_truncated, unreviewed_files = await _in_thread(
             _run_git_diff_bounded, repo, cmd, budget
         )
     except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
@@ -899,7 +994,7 @@ async def neutrino2_review_diff(
         diff_text = "".join(sorted(re.split(r"(?m)(?=^diff --git )", diff_text)))
     messages = _bundle_messages(system, f"Git diff ({label})", diff_text, f"Review focus: {focus}")
 
-    reply = await asyncio.to_thread(
+    reply = await _in_thread(
         _call_neutrino2_sync,
         messages,
         reasoning_effort,
@@ -911,7 +1006,7 @@ async def neutrino2_review_diff(
     return reply + _format_coverage_footer(truncated_items, unreviewed_files, [])
 
 
-@mcp.tool()
+@_tool
 async def neutrino2_draft_patch(
     paths: list[str],
     task: str,
@@ -940,7 +1035,7 @@ async def neutrino2_draft_patch(
     )
     messages = _bundle_messages(system, "Source Files", bundle, f"Implementation / Patch Task:\n{task}")
 
-    reply = await asyncio.to_thread(
+    reply = await _in_thread(
         _call_neutrino2_sync,
         messages,
         reasoning_effort,
@@ -949,7 +1044,7 @@ async def neutrino2_draft_patch(
     return reply + _format_coverage_footer(truncated, skipped, warnings)
 
 
-@mcp.tool()
+@_tool
 async def neutrino2_ask(
     prompt: str,
     system: str = "You are a concise, accurate local coding assistant (Neutrino-2 26.4B).",
@@ -967,7 +1062,7 @@ async def neutrino2_ask(
     if system:
         messages.append({"role": "system", "content": system})
 
-    history = _SESSIONS.get(session_id) if session_id else None
+    history = list(_SESSIONS.get(session_id, ())) if session_id else None
     history_chars = sum(len(m["content"]) for m in history) if history else 0
     budget = _compute_input_char_budget(max_tokens, extra_reserved_chars=len(system) + history_chars + 1000)
 
@@ -982,7 +1077,7 @@ async def neutrino2_ask(
         messages.extend(history)
     messages.append({"role": "user", "content": prompt})
 
-    reply = await asyncio.to_thread(_call_neutrino2_sync, messages, reasoning_effort, max_tokens)
+    reply = await _in_thread(_call_neutrino2_sync, messages, reasoning_effort, max_tokens)
 
     if session_id and not reply.startswith("ERROR:"):
         if session_id not in _SESSIONS:
@@ -995,8 +1090,15 @@ async def neutrino2_ask(
 
 
 def main(argv=None) -> None:
-    argparse.ArgumentParser(description="Run the Neutrino-2 stdio MCP server").parse_args(argv)
-    mcp.run(transport="stdio")
+    if sys.argv[1:] if argv is None else argv:
+        argparse.ArgumentParser(description="Run the Neutrino-2 stdio MCP server").parse_args(argv)
+    module = sys.modules[__name__]
+    if "mcp" in globals():
+        module.mcp.run(transport="stdio")
+        return
+    from .mcp_fast import serve
+
+    serve(module)
 
 
 if __name__ == "__main__":
