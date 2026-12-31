@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "neutrino2-worker": {
+      "command": "neutrino2-mcp",
+      "args": []
+    }
+  }
+}

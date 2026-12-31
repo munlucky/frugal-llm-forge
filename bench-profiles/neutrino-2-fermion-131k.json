@@ -3,7 +3,7 @@
   "id": "neutrino-2-fermion-131k",
   "label": "Neutrino-2 26.4B (Fermion-KV Compact 131K, effort=low)",
   "variables": {
-    "FERMION_BIN": "~/.local/bin/fermion"
+    "FERMION_BIN": "fermion"
   },
   "modelInfo": {
     "family": "Fermion Neutrino-2 (Inkling-2-Mini 26.4B)",
@@ -20,7 +20,7 @@
     "engine": "fermion-research",
     "version": "0.3.46",
     "comparisonId": "fermion-0.3.46-metal4-131k-compact",
-    "serverPath": "~/.local/bin/fermion"
+    "serverPath": "fermion"
   },
   "lifecycle": {
     "mode": "managed-process",
@@ -38,7 +38,11 @@
         "--kv",
         "auto",
         "--effort",
-        "low"
+        "low",
+        "--temperature",
+        "0",
+        "--max-new-ceiling",
+        "16384"
       ],
       "timeoutMs": 180000
     },

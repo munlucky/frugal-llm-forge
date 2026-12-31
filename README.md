@@ -1,65 +1,85 @@
-# codex-neutrino2
+# neutrino2-agent-kit
 
-Apple Silicon (M4 Pro 24 GB) 환경에서 **Neutrino-2 (26.4B, 131K Fermion-KV Compact)**를 상시 로컬 서빙하고, 기존 유료 구독(Codex / Claude Code / Antigravity)과 공존하는 **공유 MCP 워커** 및 **격리된 Neutrino-2 전용 Codex CLI**를 관리하는 스크립트·설정 저장소입니다.
+English · [한국어](README.ko.md)
 
-> **Powered by Neutrino, Fermion Research.**
+Powered by Neutrino, Fermion Research
 
-## 저장소 구조
+Use Neutrino-2 for file analysis, Git reviews, patch drafts and questions from an MCP client. The stdio worker can run alongside your existing assistant. An optional isolated Codex launcher uses Neutrino-2 as its primary model.
 
-| 경로 | 역할 | 배포/연동 위치 |
-| --- | --- | --- |
-| `codex-neutrino2` | 격리 Codex CLI 런처 (`-c model="neutrino-2"` 강제, 프록시/자동 기동) | `~/.local/bin/codex-neutrino2` (symlink) |
-| `neutrino2-responses-proxy.py` | Codex CLI v0.180+ `type: "namespace"` 툴을 `fermion`용 flat `function`으로 변환 (`127.0.0.1:8001 -> 8000`) | 런처가 자동 기동 |
-| `sync-from-codex.py` | `~/.codex`의 스킬·규칙·에이전트·호환 MCP·신뢰 프로젝트를 `codex-home/`에 자동 동기화 (`$HOME`은 `untrusted` 고정) | 런처 실행 시 자동 실행 |
-| `codex-models.json` | Codex CLI용 `neutrino-2` 131K 모델 카탈로그 | `codex-home/config.toml`에서 참조 |
-| `worker/neutrino2_worker_mcp.py` | Codex·Claude·AGY 공용 Read-Only MCP 워커 (`neutrino2_health`, `analyze_files`, `review_diff`, `draft_patch`, `ask`) | `~/.fermion/neutrino2_worker_mcp.py` (symlink) |
-| `worker/neutrino2_lifecycle.py` | 서버 헬스 체크 및 미기동 시 자동 기동 헬퍼 (`IDLE_STOP_SEC=0` 상시 유지 기본) | `~/.fermion/neutrino2_lifecycle.py` (symlink) |
-| `launchd/com.fermion.neutrino2.plist` | macOS 상시 서빙 LaunchAgent 템플릿 (`__HOME__` 치환, `--ctx 131k --kv auto --effort low --temperature 0`) | `~/Library/LaunchAgents/com.fermion.neutrino2.plist` |
-| `skills/neutrino2-worker/SKILL.md` | 에이전트용 `neutrino2-worker` 호출 가이드 스킬 | `~/.gemini/config/skills/`, `~/.claude/skills/`, `~/.codex/skills/` |
-| `bench-profiles/` | 로컬 모델 벤치마크 프로파일 JSON | 참고/벤치마크용 |
-| `docs/m4-pro-24gb-benchmark-notes.md` | M4 Pro 24 GB 실측 벤치마크 및 서빙 최적화 기록 | 문서 |
-| `scripts/apply.sh` | 심볼릭 링크·스킬·LaunchAgent 반영 스크립트 (`--reload` 지원) | 수동 실행 |
+## Install from a checkout
 
-> `codex-home/`는 SQLite DB, 세션 로그, 자동 생성 `config.toml`, `~/.codex` 심볼릭 링크 등 런타임 상태 디렉토리이므로 `.gitignore`로 제외됩니다.
+Use Python 3.11 or newer, [uv](https://docs.astral.sh/uv/) and Git. From the repository root, run
 
-## 사전 요구 사항
-
-이 저장소는 모델 가중치나 외부 런타임 바이너리를 포함하지 않습니다. 사용 전 아래 도구를 별도 설치해야 합니다.
-
-- `fermion-research` (`uv tool install fermion-research`, `fermion pull neutrino-2`)
-- OpenAI Codex CLI (`codex`) — 격리 `codex-neutrino2` 런처 사용 시
-- Python 3.11+ 및 `uv`
-
-## 설치 및 반영
-
-```bash
-# 심볼릭 링크·스킬·LaunchAgent plist 반영 (기존 서비스 재시작 없음)
-./scripts/apply.sh
-
-# LaunchAgent 등록 및 서비스 (재)기동까지 함께 적용
-./scripts/apply.sh --reload
+```sh
+uv tool install .
+uv tool update-shell
 ```
 
-## 사용법
+Open a fresh terminal so your client can find the executables. For a GUI client with its own PATH, replace the command in the printed configuration with the full path to `neutrino2-mcp` in `uv tool dir --bin`.
 
-```bash
-# Neutrino-2 서버 상태 확인
-codex-neutrino2 --status
-
-# ~/.codex 설정/스킬 수동 강제 동기화
-codex-neutrino2 --sync
-
-# 현재 프로젝트에서 Neutrino-2 전용 Codex TUI 시작
-cd /path/to/your-project
-codex-neutrino2
-
-# 단발성 비대화형 실행
-codex-neutrino2 exec "설치된 스킬 목록을 요약해줘"
+```sh
+neutrino2-kit --help
+neutrino2-kit setup claude
+neutrino2-kit status
+neutrino2-kit doctor
 ```
 
-## 라이선스 및 고지 사항
+Status probes local health without starting a server. Doctor checks for Git and Fermion and exits nonzero if either is missing. Printing configuration and running the tests require no weights.
 
-- 이 저장소의 스크립트·설정·문서는 [MIT License](./LICENSE)로 제공됩니다.
-- **서드파티 구성 요소 미포함**: Neutrino-2 모델 가중치·드래프트 트리·토크나이저·컴파일된 Metal 런타임(`fermion-research`) 및 OpenAI Codex CLI는 이 저장소에 포함되지 않으며, 각 제공자의 라이선스가 적용됩니다.
-  - **Neutrino-2** (Fermion Research): `fermion-research` Python 래퍼는 Apache-2.0, Neutrino-2 모델 가중치 및 번들 Metal 4 런타임은 **Fermion Community License 1.1** (개인·비상업·연구·교육 및 연매출/누적투자 각 USD 1M 미만 등록 조직 무료, 그 외 상업 라이선스 필요)을 따릅니다.
-- **상표 및 비제휴 고지**: "Neutrino", "Phonon", "Fermion Research"는 Fermion Research, Inc.의 상표입니다. OpenAI/Codex, Anthropic/Claude, Google/Antigravity 등 언급된 제품명은 각 소유자의 상표이며, 이 저장소는 해당 기업들과 공식 제휴 관계가 없는 개인 설정·도구 모음입니다.
+### Choose a backend
+
+The Python worker, proxy and configuration tools target macOS, Linux and Windows. The [recorded M4 Pro results](docs/m4-pro-24gb-benchmark-notes.md) cover macOS and Metal 4 only. Check runtime and hardware support separately. On a supported Mac, review the [runtime terms](#licensing) before installing Fermion and downloading the model.
+
+```sh
+uv tool install fermion-research
+fermion pull neutrino-2
+neutrino2-kit serve start
+neutrino2-kit serve status
+neutrino2-kit serve stop
+```
+
+The local worker wakes Fermion on demand at `http://127.0.0.1:8000/v1`. Set `FERMION_BIN` to override executable discovery. Serving uses `--ctx 131k --kv auto --effort low --temperature 0 --max-new-ceiling 16384`. The watchdog only stops its own child. Idle shutdown is off unless you set `NEUTRINO2_IDLE_STOP_SEC` to a positive duration. Stop a separately managed server through its own manager.
+
+On any client machine you can set `NEUTRINO2_BASE_URL` in the worker environment to a trusted, already running compatible endpoint. Use `NEUTRINO2_HEALTH_URL` for a custom health route and `NEUTRINO2_API_KEY` for credentials. A different host requires independent startup. The worker sends selected text and diffs to that endpoint. Check for secrets before sharing and set `workspace_root` for file tools. Filename checks cannot detect secrets inside files or Git diffs.
+
+## Connect a client
+
+`neutrino2-kit setup CLIENT` prints the same snippet as `--print`. Merge it into your client and restart the client. Only the first four targets accept `--write`. A changed existing file gets a timestamped sibling backup. Repeating an unchanged write creates no new backup.
+
+| Target | Default file or example |
+| --- | --- |
+| [claude](examples/claude.json) | `~/.claude.json` |
+| [codex](examples/codex.toml) | `~/.codex/config.toml` |
+| [antigravity](examples/antigravity.json) | `~/.gemini/antigravity/mcp_config.json` |
+| codex-isolated | `~/.fermion/codex-home/config.toml` for the local provider |
+| [cursor](examples/cursor.json), [windsurf](examples/windsurf.json), [generic](examples/generic.json) | Copy the `mcpServers` entry |
+| [opencode](examples/opencode.json) | Copy the local `mcp` entry |
+
+```sh
+neutrino2-kit setup codex --print
+neutrino2-kit setup codex --write
+```
+
+Start with `neutrino2_health` (optional `auto_wake=true`). Use `neutrino2_analyze_files` for bounded reads, `neutrino2_review_diff` for working tree, staged or range reviews, `neutrino2_draft_patch` for proposed edits, and `neutrino2_ask` for questions. The worker never applies patches. Check **Coverage Notice** for omissions. Conversation history lasts only for the current worker process. See the [worker skill](adapters/skills/neutrino2-worker/SKILL.md).
+
+## Optional adapters
+
+For isolated Codex, install the Codex CLI and use a POSIX shell with curl and Python 3. Run `sh adapters/codex-isolated/codex-neutrino2 --sync`, then run the same launcher without arguments or with `exec "Explain this project"`. Use `--status` for backend telemetry. The launcher starts the Responses proxy on loopback port 8001 and forwards to 8000. To run it separately, use `neutrino2-proxy` and check `http://127.0.0.1:8001/_proxy_health`. Keep the unauthenticated proxy on loopback.
+
+Each launch regenerates the isolated config from compatible settings in `PRIMARY_CODEX_HOME` (default `~/.codex`). It links skills, rules, agents, instruction files and hooks. Review these and inherited MCP servers before use. Linked file edits affect the primary home. Primary sessions and account credentials stay separate. HOME is untrusted, agents are disabled and the worker excludes itself. Set `NEUTRINO2_CODEX_HOME` to a separate absolute directory and `NEUTRINO2_CODEX_EXCLUDED_MCPS` to additional comma-separated server names.
+
+For always-on macOS serving, first stop the on-demand instance. Preview with `neutrino2-kit service --print` or `neutrino2-kit service install --dry-run`. The template expects `~/.local/bin/fermion`. Use `service install --reload` to load it, then `service status`, `service stop` or `service uninstall` under the same CLI. Other platforms should use a native service manager.
+
+### Migrate an existing checkout
+
+Close isolated sessions and back up the old `codex-home/` first. Run `sh scripts/apply-local.sh --dry-run` from the checkout holding that directory. After reviewing the plan, run `sh scripts/apply-local.sh` to replace the tool installation with an editable one. Keep this checkout in place. The script moves legacy state into the isolated home, retains conflicting files as timestamped backups, installs `~/.local/bin/codex-neutrino2` and compatibility scripts in `~/.fermion`, copies the skill to Claude, Codex and Antigravity, syncs config and writes the macOS plist. Add `--reload` only to reload the LaunchAgent. To recover, stop active processes and restore your saved directories and affected configuration backups.
+
+## Development
+
+Run `uv run --extra dev ruff check src tests scripts`, `uv run --extra dev pytest -v` and `uv run python scripts/verify-install.py`. The last command builds and installs a wheel in a temporary environment. The [benchmark profiles](bench-profiles/) use a managed server on 8441 or an existing server on 8000. Tests do not repeat the hardware benchmarks.
+
+## Licensing
+
+The kit's original code is [MIT licensed](LICENSE). This independent project has no affiliation with Fermion Research or the client vendors. It distributes no model, tokenizer, draft weights, native runtime or vendor SDK.
+
+[Fermion Research 0.3.46](https://pypi.org/project/fermion-research/0.3.46/) distinguishes Apache-2.0 Python code from materials covered by Fermion Community License 1.1. Read the release's `LICENSE-NEUTRINO-2.md` and notices before use. Commercial use may require [registration](https://fermionresearch.com/phonon/register) or a [commercial license](https://fermionresearch.com/deploy). SDKs and NVIDIA serving have separate terms. The MIT license grants no rights to vendor trademarks. See the [publication review](docs/publication-review.md).

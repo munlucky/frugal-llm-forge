@@ -1,0 +1,33 @@
+name: CI
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python: ["3.11", "3.12"]
+    runs-on: ${{ matrix.os }}
+    env:
+      PYTHONUTF8: "1"
+      UV_PYTHON: ${{ matrix.python }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync --locked --extra dev
+      - run: uv run --locked --extra dev ruff check src tests scripts
+      - run: uv run --locked --extra dev pytest -v
+      - run: uv run --locked python scripts/verify-install.py
+      - if: runner.os != 'Windows'
+        run: |
+          sh -n adapters/codex-isolated/codex-neutrino2
+          sh -n scripts/apply-local.sh
+      - if: runner.os == 'macOS'
+        run: plutil -lint adapters/launchd/com.fermion.neutrino2.plist

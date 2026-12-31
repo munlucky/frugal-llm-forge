@@ -1,0 +1,73 @@
+import asyncio
+from unittest.mock import MagicMock
+
+import pytest
+
+from neutrino2_kit import mcp_server as worker
+
+
+def test_public_tools():
+    assert {t.name for t in asyncio.run(worker.mcp.list_tools())} == {
+        "neutrino2_health",
+        "neutrino2_analyze_files",
+        "neutrino2_review_diff",
+        "neutrino2_draft_patch",
+        "neutrino2_ask",
+    }
+
+
+@pytest.mark.parametrize("path", [".env.local", ".SSH/config", "id_rsa", "token.pem", "credentials.json"])
+def test_sensitive(tmp_path, path):
+    assert "DENIED" in worker._validate_path(str(tmp_path / path))[1]
+
+
+def test_read_coverage(tmp_path):
+    path = tmp_path / "source"
+    path.write_text("abcde")
+    paths = [str(path), str(tmp_path.parent), str(tmp_path / ".env")]
+    text, warnings, truncated, skipped = worker._read_files_bundle(paths, 3, 1024, str(tmp_path))
+    assert "1: abc" in text and "abcde" not in text
+    assert truncated and skipped == paths[1:]
+    footer = worker._format_coverage_footer(truncated, skipped, warnings)
+    assert "[Coverage Notice]" in footer and "outside workspace_root" in footer
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        {"mode": "range", "base_ref": "--output=bad"},
+        {"mode": "range", "head_ref": "a b"},
+        {"pathspecs": ["--ext-diff"]},
+        {"mode": "unknown"},
+    ],
+)
+def test_git_input(tmp_path, args, monkeypatch):
+    monkeypatch.setattr(worker, "_run_git_diff_bounded", lambda *_: pytest.fail("unexpected git diff"))
+    assert asyncio.run(worker.neutrino2_review_diff(str(tmp_path), **args)).startswith("ERROR:")
+
+
+def test_request(monkeypatch, tmp_path):
+    monkeypatch.setattr(worker, "LOCK_PATH", tmp_path / "lock")
+    monkeypatch.setattr(worker, "NEUTRINO2_BASE_URL", "http://127.0.0.1:8000/v1")
+    lifecycle = MagicMock()
+    monkeypatch.setattr(worker, "_lifecycle", lifecycle)
+    client = MagicMock()
+    monkeypatch.setattr(worker.httpx, "Client", client)
+    post = client.return_value.__enter__.return_value.post
+    post.return_value.json.return_value = {"choices": [{"message": {"content": "answer"}}]}
+    answer = worker._call_neutrino2_sync([], max_tokens=99999)
+    lifecycle.ensure_running.assert_called_once()
+    assert answer.startswith("answer")
+    payload = post.call_args.kwargs["json"]
+    assert payload["max_tokens"] == 16384
+    assert payload["temperature"] == 0 and payload["reasoning_effort"] == "low"
+
+
+def test_session_history(monkeypatch):
+    monkeypatch.setattr(worker, "_SESSIONS", {})
+    invoke = MagicMock(return_value="answer\n\n---\n[neutrino2-worker metadata]")
+    monkeypatch.setattr(worker, "_call_neutrino2_sync", invoke)
+    for prompt in ("first", "second"):
+        asyncio.run(worker.neutrino2_ask(prompt=prompt, session_id="demo"))
+    messages = invoke.call_args.args[0]
+    assert [item["content"] for item in messages[-3:]] == ["first", "answer", "second"]

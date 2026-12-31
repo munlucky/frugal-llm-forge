@@ -1,11 +1,3 @@
-#!/usr/bin/env -S uv run --script
-# /// script
-# requires-python = ">=3.11"
-# dependencies = [
-#   "mcp>=2.0.0",
-#   "httpx>=0.27.0",
-# ]
-# ///
 """
 Local Neutrino-2 (26.4B, 131K Fermion-KV) Coding Worker MCP Server.
 
@@ -15,40 +7,39 @@ read-only file analysis, git-diff review, patch drafting, and long-context Q&A
 to local Neutrino-2:
 - Read-only file & git-diff tools with bounded streaming reads and [Coverage Notice].
 - Structured git-diff modes (no arbitrary git flag injection) and sensitive-file guardrails.
-- Cross-process fcntl file lock (/tmp/neutrino2_worker.lock) paired with single-slot Metal serving.
+- Cross-process file lock paired with single-slot Metal serving.
 """
 
 from __future__ import annotations
 
+import argparse
 import asyncio
-import errno
-import fcntl
 import os
 import re
 import subprocess
-import sys
 import time
 from collections import deque
-from contextlib import contextmanager
 from pathlib import Path
+from tempfile import gettempdir
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 import httpx
 from mcp.server.mcpserver import MCPServer
 
-_FERMION_DIR = str(Path(__file__).resolve().parent)
-if _FERMION_DIR not in sys.path:
-    sys.path.insert(0, _FERMION_DIR)
-import neutrino2_lifecycle as _lifecycle
+from . import lifecycle as _lifecycle
+from .locking import file_lock
 
 NEUTRINO2_BASE_URL = os.environ.get("NEUTRINO2_BASE_URL", "http://127.0.0.1:8000/v1").rstrip("/")
 NEUTRINO2_HEALTH_URL = os.environ.get(
     "NEUTRINO2_HEALTH_URL",
-    NEUTRINO2_BASE_URL[:-3] + "/health" if NEUTRINO2_BASE_URL.endswith("/v1") else NEUTRINO2_BASE_URL + "/health",
+    NEUTRINO2_BASE_URL[:-3] + "/health"
+    if NEUTRINO2_BASE_URL.endswith("/v1")
+    else NEUTRINO2_BASE_URL + "/health",
 )
 NEUTRINO2_MODEL = os.environ.get("NEUTRINO2_MODEL", "neutrino-2")
 NEUTRINO2_API_KEY = os.environ.get("NEUTRINO2_API_KEY", "fermion-local")
-LOCK_PATH = Path(os.environ.get("NEUTRINO2_LOCK_PATH", "/tmp/neutrino2_worker.lock"))
+LOCK_PATH = Path(os.environ.get("NEUTRINO2_LOCK_PATH", Path(gettempdir()) / "neutrino2_worker.lock"))
 LOCK_TIMEOUT_SEC = float(os.environ.get("NEUTRINO2_LOCK_TIMEOUT_SEC", "120"))
 DEFAULT_TIMEOUT_SEC = float(os.environ.get("NEUTRINO2_TIMEOUT_SEC", "240"))
 MAX_CONTEXT_TOKENS = int(os.environ.get("NEUTRINO2_MAX_CONTEXT_TOKENS", "131072"))
@@ -70,29 +61,13 @@ _SESSIONS: dict[str, deque[dict[str, str]]] = {}
 _MAX_SESSION_TURNS = 12
 
 
-@contextmanager
+def _uses_local_server() -> bool:
+    url = urlsplit(NEUTRINO2_BASE_URL)
+    return url.scheme == "http" and url.netloc in {"127.0.0.1:8000", "localhost:8000"}
+
+
 def _cross_process_gpu_lock(timeout_sec: float = LOCK_TIMEOUT_SEC):
-    """Serialize worker requests across processes with a bounded wait timeout."""
-    LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
-    deadline = time.monotonic() + max(1.0, timeout_sec)
-    with open(LOCK_PATH, "w") as lock_file:
-        while True:
-            try:
-                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except OSError as exc:
-                if exc.errno not in (errno.EACCES, errno.EAGAIN):
-                    raise
-                if time.monotonic() >= deadline:
-                    raise TimeoutError(
-                        f"Timed out waiting {timeout_sec:.0f}s for local Neutrino-2 Metal lock ({LOCK_PATH}). "
-                        "Another client is currently running inference."
-                    )
-                time.sleep(0.2)
-        try:
-            yield
-        finally:
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+    return file_lock(LOCK_PATH, timeout_sec)
 
 
 def _normalize_reasoning_effort(effort: str) -> str:
@@ -115,7 +90,7 @@ def _compute_input_char_budget(max_tokens: int, extra_reserved_chars: int = 4000
 def _is_sensitive_path(resolved: Path) -> str | None:
     """Return a reason string if the path points to obvious credentials/secrets."""
     for part in resolved.parts:
-        if part in _BLOCKED_DIR_NAMES:
+        if part.casefold() in _BLOCKED_DIR_NAMES:
             return f"Blocked sensitive directory '{part}'"
     name = resolved.name
     for pat in _BLOCKED_FILE_PATTERNS:
@@ -185,7 +160,7 @@ def _read_files_bundle(
 
         try:
             text, was_truncated = _read_file_bounded(p, raw_cap)
-        except Exception as exc:
+        except OSError as exc:
             warnings.append(f"Failed to read {p}: {exc}")
             skipped_files.append(str(p))
             continue
@@ -222,8 +197,8 @@ def _run_git_diff_bounded(repo: Path, cmd: list[str], char_budget: int) -> tuple
     try:
         names_out = subprocess.check_output(name_cmd, text=True, stderr=subprocess.STDOUT, timeout=15)
         all_changed = [line.strip() for line in names_out.splitlines() if line.strip()]
-    except Exception:
-        pass
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        all_changed = []
 
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace")
     collected: list[str] = []
@@ -303,7 +278,7 @@ def _call_neutrino2_sync(
     t_start = time.monotonic()
     try:
         with _cross_process_gpu_lock():
-            if NEUTRINO2_BASE_URL.startswith(("http://127.0.0.1:8000", "http://localhost:8000")):
+            if _uses_local_server():
                 _lifecycle.ensure_running()
             t_infer = time.monotonic()
             lock_wait = t_infer - t_start
@@ -315,7 +290,7 @@ def _call_neutrino2_sync(
             infer_sec = time.monotonic() - t_infer
     except TimeoutError as exc:
         return f"ERROR: {exc}"
-    except RuntimeError as exc:
+    except (RuntimeError, OSError) as exc:
         return f"ERROR: Failed to auto-start local Neutrino-2: {exc}"
     except httpx.HTTPStatusError as exc:
         body = (exc.response.text or "")[:500]
@@ -347,9 +322,10 @@ def _call_neutrino2_sync(
 @mcp.tool()
 async def neutrino2_health(auto_wake: bool = False) -> str:
     """Check local Neutrino-2 server status (awake vs on-demand sleeping), KV mode, memory footprint, and 131K capacity."""
+
     def _check() -> str:
         try:
-            if auto_wake and NEUTRINO2_BASE_URL.startswith(("http://127.0.0.1:8000", "http://localhost:8000")):
+            if auto_wake and _uses_local_server():
                 _lifecycle.ensure_running()
             with httpx.Client(timeout=3.0) as client:
                 hr = client.get(NEUTRINO2_HEALTH_URL)
@@ -358,8 +334,8 @@ async def neutrino2_health(auto_wake: bool = False) -> str:
                 mr = client.get(f"{NEUTRINO2_BASE_URL}/models")
                 mr.raise_for_status()
                 models = [m.get("id") for m in mr.json().get("data", [])]
-        except Exception:
-            if NEUTRINO2_BASE_URL.startswith(("http://127.0.0.1:8000", "http://localhost:8000")) and Path(_lifecycle.FERMION_BIN).exists():
+        except (httpx.HTTPError, OSError, RuntimeError, ValueError, AttributeError, TypeError):
+            if _uses_local_server() and Path(_lifecycle.FERMION_BIN).exists():
                 return (
                     f"SLEEPING (ON-DEMAND READY): local Neutrino-2 is currently idle/stopped to save ~6-7 GB RAM.\n"
                     f"It will auto-start in ~1s on the next tool call and auto-stop after {_lifecycle.IDLE_STOP_SEC // 60} min idle."
@@ -485,7 +461,7 @@ async def neutrino2_review_diff(
         diff_text, was_truncated, unreviewed_files = await asyncio.to_thread(
             _run_git_diff_bounded, repo, cmd, budget
         )
-    except Exception as exc:
+    except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
         return f"ERROR running git diff: {exc}"
 
     if not diff_text.strip():
@@ -504,7 +480,9 @@ async def neutrino2_review_diff(
         reasoning_effort,
         max_tokens,
     )
-    truncated_items = [f"git diff truncated at {len(diff_text)} chars (budget={budget})"] if was_truncated else []
+    truncated_items = (
+        [f"git diff truncated at {len(diff_text)} chars (budget={budget})"] if was_truncated else []
+    )
     return reply + _format_coverage_footer(truncated_items, unreviewed_files, [])
 
 
@@ -571,7 +549,9 @@ async def neutrino2_ask(
     truncated_items: list[str] = []
     if len(prompt) > budget:
         prompt = prompt[:budget]
-        truncated_items.append(f"prompt truncated to {budget} chars to fit {MAX_CONTEXT_TOKENS} context budget")
+        truncated_items.append(
+            f"prompt truncated to {budget} chars to fit {MAX_CONTEXT_TOKENS} context budget"
+        )
 
     if history:
         messages.extend(history)
@@ -589,5 +569,10 @@ async def neutrino2_ask(
     return reply + _format_coverage_footer(truncated_items, [], [])
 
 
-if __name__ == "__main__":
+def main(argv=None) -> None:
+    argparse.ArgumentParser(description="Run the Neutrino-2 stdio MCP server").parse_args(argv)
     mcp.run(transport="stdio")
+
+
+if __name__ == "__main__":
+    main()

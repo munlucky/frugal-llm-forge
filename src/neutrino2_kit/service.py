@@ -1,0 +1,65 @@
+"""Render and manage the macOS LaunchAgent."""
+
+import os
+import plistlib
+import subprocess
+import sys
+from pathlib import Path
+from xml.sax.saxutils import escape
+
+from .files import ADAPTERS, replace_file
+
+LABEL = "com.fermion.neutrino2"
+ACTIONS = ("print", "install", "uninstall", "start", "stop", "restart", "reload", "status")
+
+
+def render():
+    template = (ADAPTERS / "launchd" / (LABEL + ".plist")).read_text(encoding="utf-8")
+    text = template.replace("__HOME__", escape(str(Path.home())))
+    plistlib.loads(text.encode())
+    return text
+
+
+def service(action, dry_run=False, reload=False):
+    if action == "print":
+        print(render(), end="")
+        return 0
+    if sys.platform != "darwin":
+        print(
+            "LaunchAgent management requires macOS. Use neutrino2-kit serve or your native service manager."
+        )
+        return 0
+    path = Path.home() / "Library/LaunchAgents" / (LABEL + ".plist")
+    domain = f"gui/{os.getuid()}"
+    target = f"{domain}/{LABEL}"
+
+    def run(*args, check=True):
+        if dry_run:
+            print("launchctl", *args)
+            return 0
+        return subprocess.run(["launchctl", *args], check=check).returncode
+
+    if action == "install":
+        if dry_run:
+            print("Install", path)
+            print(render(), end="")
+        else:
+            (Path.home() / ".fermion/logs").mkdir(parents=True, exist_ok=True)
+            replace_file(path, render())
+        if not reload:
+            return 0
+        action = "reload"
+    if action == "status":
+        return run("print", target, check=False)
+    if action in ("reload", "uninstall", "stop"):
+        run("bootout", target, check=False)
+        if action == "uninstall":
+            if dry_run:
+                print("Remove", path)
+            else:
+                path.unlink(missing_ok=True)
+        if action != "reload":
+            return 0
+    if action in ("reload", "start"):
+        run("bootstrap", domain, str(path))
+    return run("kickstart", "-k", target)

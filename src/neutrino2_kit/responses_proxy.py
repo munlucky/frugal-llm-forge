@@ -1,4 +1,3 @@
-#!/opt/homebrew/bin/python3.11
 """
 Lightweight local Responses API compatibility proxy for Codex CLI (v0.180+) -> Fermion Neutrino-2.
 
@@ -20,16 +19,11 @@ import argparse
 import http.client
 import json
 import os
-import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-_FERMION_DIR = str(Path("~/.fermion").expanduser())
-if _FERMION_DIR not in sys.path:
-    sys.path.insert(0, _FERMION_DIR)
-import neutrino2_lifecycle as _lifecycle
+from . import lifecycle as _lifecycle
 
 UPSTREAM_HOST = os.environ.get("NEUTRINO2_UPSTREAM_HOST", "127.0.0.1")
 UPSTREAM_PORT = int(os.environ.get("NEUTRINO2_UPSTREAM_PORT", "8000"))
@@ -97,6 +91,14 @@ def rewrite_request_body(body: dict[str, Any]) -> tuple[dict[str, Any], dict[str
     return body, flat_to_ns
 
 
+def _restore_json(data: bytes, mapping: dict[str, tuple[str, str]]) -> bytes:
+    try:
+        obj = json.loads(data)
+    except ValueError:
+        return data
+    return json.dumps(restore_namespaces(obj, mapping), ensure_ascii=False).encode("utf-8")
+
+
 def restore_namespaces(obj: Any, flat_to_ns: dict[str, tuple[str, str]]) -> Any:
     if not flat_to_ns:
         return obj
@@ -127,11 +129,17 @@ class ProxyHandler(BaseHTTPRequestHandler):
         parsed_path = urlsplit(path).path
 
         # Auto-wake local Neutrino-2 on demand whenever Codex sends API traffic
-        if UPSTREAM_HOST in ("127.0.0.1", "localhost") and UPSTREAM_PORT == 8000 and parsed_path.startswith("/v1/"):
+        if (
+            UPSTREAM_HOST in ("127.0.0.1", "localhost")
+            and UPSTREAM_PORT == 8000
+            and parsed_path.startswith("/v1/")
+        ):
             try:
                 _lifecycle.ensure_running()
-            except Exception as exc:
-                err = json.dumps({"error": {"message": f"failed to auto-start neutrino-2: {exc}"}}).encode("utf-8")
+            except (OSError, RuntimeError) as exc:
+                err = json.dumps({"error": {"message": f"failed to auto-start neutrino-2: {exc}"}}).encode(
+                    "utf-8"
+                )
                 self.send_response(503)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(err)))
@@ -151,7 +159,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 if isinstance(parsed, dict):
                     parsed, flat_to_ns = rewrite_request_body(parsed)
                     raw_body = json.dumps(parsed, ensure_ascii=False).encode("utf-8")
-            except Exception as exc:
+            except ValueError as exc:
                 err = json.dumps({"error": {"message": f"proxy parse error: {exc}"}}).encode("utf-8")
                 self.send_response(400)
                 self.send_header("Content-Type", "application/json")
@@ -195,23 +203,15 @@ class ProxyHandler(BaseHTTPRequestHandler):
                     if is_responses and flat_to_ns and line.startswith(b"data: "):
                         payload_bytes = line[6:].strip()
                         if payload_bytes and payload_bytes != b"[DONE]":
-                            try:
-                                ev = json.loads(payload_bytes.decode("utf-8"))
-                                restore_namespaces(ev, flat_to_ns)
-                                line = b"data: " + json.dumps(ev, ensure_ascii=False).encode("utf-8") + b"\n"
-                            except Exception:
-                                pass
+                            restored = _restore_json(payload_bytes, flat_to_ns)
+                            if restored != payload_bytes:
+                                line = b"data: " + restored + b"\n"
                     self.wfile.write(line)
                     self.wfile.flush()
             else:
                 data = resp.read()
                 if is_responses and flat_to_ns and "application/json" in ctype.lower() and data:
-                    try:
-                        obj = json.loads(data.decode("utf-8"))
-                        restore_namespaces(obj, flat_to_ns)
-                        data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
-                    except Exception:
-                        pass
+                    data = _restore_json(data, flat_to_ns)
                 self.send_response(resp.status)
                 for k, v in resp.getheaders():
                     kl = k.lower()
@@ -223,7 +223,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 self.end_headers()
                 if data:
                     self.wfile.write(data)
-        except Exception as exc:
+        except (OSError, http.client.HTTPException) as exc:
             err = json.dumps({"error": {"message": f"upstream neutrino-2 error: {exc}"}}).encode("utf-8")
             self.send_response(502)
             self.send_header("Content-Type", "application/json")
@@ -238,7 +238,13 @@ class ProxyHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         if urlsplit(self.path).path == "/_proxy_health":
-            payload = json.dumps({"status": "ok", "proxy": "neutrino2-responses-proxy", "upstream": f"http://{UPSTREAM_HOST}:{UPSTREAM_PORT}"}).encode("utf-8")
+            payload = json.dumps(
+                {
+                    "status": "ok",
+                    "proxy": "neutrino2-responses-proxy",
+                    "upstream": f"http://{UPSTREAM_HOST}:{UPSTREAM_PORT}",
+                }
+            ).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(payload)))
@@ -255,17 +261,19 @@ class ProxyHandler(BaseHTTPRequestHandler):
         self._forward("DELETE")
 
 
-def main() -> int:
+def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8001)
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
     server = ThreadingHTTPServer((args.host, args.port), ProxyHandler)
     server.daemon_threads = True
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
+    finally:
+        server.server_close()
     return 0
 
 
