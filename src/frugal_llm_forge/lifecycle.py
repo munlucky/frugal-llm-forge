@@ -119,10 +119,22 @@ def _should_stop(pid: int) -> bool:
         return False
 
 
+def no_window_options() -> dict:
+    """Popen options that keep a console child from flashing a window on Windows.
+
+    The flag constants only exist on Windows builds of subprocess, so fall
+    back to their documented values; that also lets tests simulate Windows
+    on any platform.
+    """
+    if os.name != "nt":
+        return {}
+    return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
+
+
 def run_watchdog(token: str) -> int:
     # Keep the OS child handle even with idle shutdown disabled. A stale
     # state file or an unrelated PID returned by /health cannot be signalled.
-    server_options = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+    server_options = no_window_options()
     with (
         file_lock(STATE / "server.lock", 0),
         subprocess.Popen(serve_command(), stdin=subprocess.DEVNULL, **server_options) as server,
@@ -156,8 +168,18 @@ def ensure_running(startup_timeout: float = health_config.get("startupTimeoutMs"
             touch_activity()
             return health
         LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        # CREATE_NO_WINDOW gives the watchdog its own hidden console, so it
+        # is not attached to the launching terminal and closing that
+        # terminal does not take the watchdog (or its server child) down.
+        # CREATE_NEW_PROCESS_GROUP keeps Ctrl+C in the terminal from
+        # reaching it. DETACHED_PROCESS must not be combined with
+        # CREATE_NO_WINDOW; a detached console child creates a visible
+        # console window of its own.
         options = (
-            {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW}
+            {
+                "creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+                | no_window_options()["creationflags"]
+            }
             if os.name == "nt"
             else {"start_new_session": True}
         )

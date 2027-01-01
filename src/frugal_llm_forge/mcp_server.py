@@ -425,7 +425,16 @@ def _validate_git_ref(ref: str, label: str) -> str | None:
 
 def _run_git_diff_bounded(repo: Path, cmd: list[str], char_budget: int) -> tuple[str, bool, list[str]]:
     """Stream git diff output up to char_budget and report any unreviewed files."""
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace")
+    # The MCP host may have launched us without a console; without
+    # CREATE_NO_WINDOW the git child would flash a console window.
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        errors="replace",
+        **_lifecycle.no_window_options(),
+    )
     try:
         assert proc.stdout is not None
         diff_text = proc.stdout.read(max(0, char_budget) + 1)
