@@ -16,7 +16,7 @@
 
 ## 재현 조건
 
-05b5888의 src/neutrino2_kit/responses_proxy.py를 세 자리 숫자 폴더별로 복사하고 전후 경로를 일치시켰다. 각 세션은 새 프로세스에서 MCP initialize와 notifications/initialized 이후 neutrino2_analyze_files를 세 번 호출한다. paths와 task만 전달한다. 동일 경로로 재측정할 때는 첫 요청이 캐시에 남아 있을 수 있어 cached 값을 확인한다.
+05b5888의 src/frugal_llm_forge/responses_proxy.py를 세 자리 숫자 폴더별로 복사하고 전후 경로를 일치시켰다. 각 세션은 새 프로세스에서 MCP initialize와 notifications/initialized 이후 frugal_analyze_files를 세 번 호출한다. paths와 task만 전달한다. 동일 경로로 재측정할 때는 첫 요청이 캐시에 남아 있을 수 있어 cached 값을 확인한다.
 
 1. In _exchange, what timeout in seconds is set on HTTPConnection?
 2. List the HTTP status codes that trigger a local retry in _exchange and cite the line.

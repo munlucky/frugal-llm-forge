@@ -4,7 +4,7 @@
 
 ## 언제 쓰면 좋은가
 
-함수 이름을 알고 있으면 `neutrino2-kit brief --symbol _exchange -q '어떤 경우에 재시도하나요?' src/neutrino2_kit/responses_proxy.py`처럼 지정한다. 이 경우 로컬에서 AST로 함수 전체를 가져오므로 추론 대기가 없다. 이름을 모르는 조회는 로컬 모델이 필요한 줄을 고르고 키트가 그 번호에 해당하는 원문을 담는다. 판단과 편집은 기존 에이전트에 맡긴다. 근거가 이미 있거나 한 번의 검색으로 충분한 경우에는 굳이 실행할 필요가 없다.
+함수 이름을 알고 있으면 `frugal-llm brief --symbol _exchange -q '어떤 경우에 재시도하나요?' src/frugal_llm_forge/responses_proxy.py`처럼 지정한다. 이 경우 로컬에서 AST로 함수 전체를 가져오므로 추론 대기가 없다. 이름을 모르는 조회는 로컬 모델이 필요한 줄을 고르고 키트가 그 번호에 해당하는 원문을 담는다. 판단과 편집은 기존 에이전트에 맡긴다. 근거가 이미 있거나 한 번의 검색으로 충분한 경우에는 굳이 실행할 필요가 없다.
 
 이 기능은 명시적으로 실행할 때만 동작한다. 앱의 전역 지침과 기본 모델, 도구 권한은 변경하지 않는다. CLI에 넘기는 질문과 원문은 해당 제공자에게 전송된다. 비밀 정보가 들어 있는 파일에는 사용하지 않는다.
 
@@ -30,7 +30,7 @@
 
 ### 재현 방법
 
-`src/neutrino2_kit`에서 아래 파일과 `responses_proxy.py`를 빈 작업 폴더에 그대로 복사한다. 각 파일에는 아래 질문을 사용한다. 정답은 호스트에 주지 않는다.
+`src/frugal_llm_forge`에서 아래 파일과 `responses_proxy.py`를 빈 작업 폴더에 그대로 복사한다. 각 파일에는 아래 질문을 사용한다. 정답은 호스트에 주지 않는다.
 
 | 파일 | 질문 | 확인할 행 |
 |---|---|---|
@@ -40,7 +40,7 @@
 | service.py | On macOS, what is the maximum bootstrap attempt count and what delay is used between failures? | 15, 69–76 |
 | setup_clients.py | Where is the Antigravity client config file located relative to the home directory? | 35 |
 
-`Using only {file} in the current directory, {question} Answer in one short English sentence citing the relevant file:line(s). Read only. If sufficient source evidence is supplied use it directly, otherwise inspect the file.`을 직접 처리의 입력으로 썼다. 근거 포함 조건에서는 같은 문장을 `neutrino2-kit brief -q "$question" "$file"`에 주고 성공 시 JSON 원문만 첫 요청으로 넘겼다. 입력 원문과 최종 결과를 한 번씩만 집계했다. 셸에서 생성된 텍스트를 실행하지 않는다.
+`Using only {file} in the current directory, {question} Answer in one short English sentence citing the relevant file:line(s). Read only. If sufficient source evidence is supplied use it directly, otherwise inspect the file.`을 직접 처리의 입력으로 썼다. 근거 포함 조건에서는 같은 문장을 `frugal-llm brief -q "$question" "$file"`에 주고 성공 시 JSON 원문만 첫 요청으로 넘겼다. 입력 원문과 최종 결과를 한 번씩만 집계했다. 셸에서 생성된 텍스트를 실행하지 않는다.
 
 한 번에 한 세션만 실행하고 질문마다 순서를 바꿨다. Codex와 AGY는 직접 처리부터, Claude는 근거 포함부터 시작했다. 로컬 모델에서 질문들을 미리 실행했다. CLI 시작 전부터 종료까지 단조 시계로 쟀고, 근거 포함 조건은 별도 Python 프로세스 시작 직전부터 쟀다. 로컬 서버의 휴면 기동, 사용자 검토 시간, 데스크톱 자동 연동은 측정하지 않았다.
 
@@ -67,7 +67,7 @@
 `scripts/brief_agy.py`는 [Antigravity CLI의 스트리밍 입력](https://antigravity.google/docs/cli/headless/)을 이용한다. AGY를 먼저 실행하고 로컬 근거를 준비한다. 유효한 근거가 있고 실행자가 `--send`를 지정한 경우에만 질문과 발췌문을 하나의 사용자 메시지로 전달한다. 실패 시 자동 재시도하지 않는다. 기본 실행으로 AGY 세션은 열릴 수 있지만 질문은 보내지 않는다. `agy`가 PATH에 없으면 `--agy`에 설치한 CLI 실행 파일의 절대 경로를 지정한다.
 
 ```sh
-python3 scripts/brief_agy.py -q 'What is the maximum lock retry sleep?' src/neutrino2_kit/locking.py
+python3 scripts/brief_agy.py -q 'What is the maximum lock retry sleep?' src/frugal_llm_forge/locking.py
 ```
 
 CLI 1.6.7을 직접 기동하고, 같은 다섯 질문에 대해 로컬 처리 완료와 AGY의 첫 `init` 시각을 측정했다. 두 작업의 시작 시점은 같고, 이 실험은 표준 입력에 사용자 메시지를 쓰지 않고 종료했다. 각 행의 준비 완료 시각은 두 작업 중 늦은 쪽이다. 앞서 모델이 처리한 파일을 사용했으며 캐시를 비우지 않았다.

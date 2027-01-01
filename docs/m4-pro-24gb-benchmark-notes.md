@@ -51,7 +51,7 @@ Commit 5233b35 against prompt pins, focused input and a 512 token thinking cap. 
 
 #### Evidence instead of hidden thinking
 
-`neutrino2_analyze_files` now defaults to `reasoning_effort="auto"`. A short question that names definitions gets effort `none` and a form that quotes the deciding code before the answer. Other tasks, and calls with numeric arguments, keep `low`. The form was tuned on 24 questions. Of the 22 below, 12 were new and 10 came from the tuning set. 17 Python files, 59,694 shared tokens, 131K context, default settings, one run each.
+`frugal_analyze_files` now defaults to `reasoning_effort="auto"`. A short question that names definitions gets effort `none` and a form that quotes the deciding code before the answer. Other tasks, and calls with numeric arguments, keep `low`. The form was tuned on 24 questions. Of the 22 below, 12 were new and 10 came from the tuning set. 17 Python files, 59,694 shared tokens, 131K context, default settings, one run each.
 
 | Path | Median | Range | Correct |
 | --- | --- | --- | --- |
@@ -89,6 +89,6 @@ The four round 2 questions that defeated most candidates were all answered corre
 
 ## 4. Next Candidate Improvement Axes
 
-1. **Upstream `fermion-research` upgrades**: Re-benchmark whenever Fermion Research ships newer Metal 4 / draft-tree kernels or native `type: "namespace"` Responses API support (which would allow retiring `neutrino2-proxy`).
-2. **MCP Worker prompt & chunking quality**: Measure real coding accuracy on `neutrino2_analyze_files`, `neutrino2_review_diff`, and `neutrino2_draft_patch` (e.g., optimal `effort` per tool, structured diff hunk framing).
-3. **Responses Proxy latency & streaming**: Profile `neutrino2-proxy` overhead and keep compatibility with future Codex CLI releases.
+1. **Upstream `fermion-research` upgrades**: Re-benchmark whenever Fermion Research ships newer Metal 4 / draft-tree kernels or native `type: "namespace"` Responses API support (which would allow retiring `frugal-proxy`).
+2. **MCP Worker prompt & chunking quality**: Measure real coding accuracy on `frugal_analyze_files`, `frugal_review_diff`, and `frugal_draft_patch` (e.g., optimal `effort` per tool, structured diff hunk framing).
+3. **Responses Proxy latency & streaming**: Profile `frugal-proxy` overhead and keep compatibility with future Codex CLI releases.
