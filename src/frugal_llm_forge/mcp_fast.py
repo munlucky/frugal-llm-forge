@@ -452,7 +452,8 @@ def _refresh_catalog():
             {"jsonrpc": "2.0", "method": "notifications/initialized"},
             *({"jsonrpc": "2.0", "id": 0, "method": method} for method in _LISTS),
         )
-        with subprocess.Popen([sys.executable, "-c", code], stdin=-1, stdout=-1) as server:
+        flags = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)} if os.name == "nt" else {}
+        with subprocess.Popen([sys.executable, "-c", code], stdin=-1, stdout=-1, **flags) as server:
             replies = []
             for message in messages:
                 server.stdin.write(_encode(message))

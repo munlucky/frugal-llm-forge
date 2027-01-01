@@ -119,6 +119,17 @@ def test_only_stop_child(state, monkeypatch):
     assert life.run_watchdog("owned") == 0
     child.terminate.assert_called_once()
     assert not life.OWNER.exists()
+    if life.os.name == "nt":
+        assert popen.call_args.kwargs["creationflags"] & subprocess.CREATE_NO_WINDOW
+
+
+def test_no_window_options_simulated_windows(monkeypatch):
+    # The flag constants fall back to their documented values, so the
+    # Windows branch is covered on macOS/Linux CI too.
+    monkeypatch.setattr(life.os, "name", "nt")
+    assert life.no_window_options() == {"creationflags": 0x08000000}
+    monkeypatch.setattr(life.os, "name", "posix")
+    assert life.no_window_options() == {}
 
 
 def test_status_no_wake(monkeypatch, capsys):
