@@ -27,13 +27,13 @@ def isolated_home():
 
 
 def _destination(src, home):
-    dst = Path(os.getenv("NEUTRINO2_CODEX_HOME", "~/.fermion/codex-home")).expanduser().resolve()
+    dst = Path(os.getenv("FRUGAL_CODEX_HOME", "~/.fermion/codex-home")).expanduser().resolve()
     return _check_destination(src, home, dst)
 
 
 def _check_destination(src, home, dst):
     if dst == home or dst.is_relative_to(src) or src.is_relative_to(dst):
-        raise ValueError("Choose a separate NEUTRINO2_CODEX_HOME outside the primary Codex home")
+        raise ValueError("Choose a separate FRUGAL_CODEX_HOME outside the primary Codex home")
     return dst
 
 
@@ -42,14 +42,14 @@ def local_config():
 
 
 def _port():
-    return int(os.getenv("NEUTRINO2_PROXY_PORT", "8001"))
+    return int(os.getenv("FRUGAL_LLM_PROXY_PORT", "8001"))
 
 
 def _local_config(home, port):
     base = f"http://127.0.0.1:{port}/v1"
     model = {
         "model": "neutrino-2",
-        "model_provider": "neutrino2_local",
+        "model_provider": "frugal_local",
         "model_context_window": 131072,
         "model_auto_compact_token_limit": 98304,
     }
@@ -67,7 +67,7 @@ def _local_config(home, port):
         },
         "agents": {"enabled": False},
         "model_providers": {
-            "neutrino2_local": {
+            "frugal_local": {
                 "name": "Neutrino-2 (local Fermion)",
                 "base_url": base,
                 "wire_api": "responses",
@@ -247,7 +247,7 @@ def _sync_paths():
         paths = (
             os.path.expanduser(os.getenv("PRIMARY_CODEX_HOME", "~/.codex")),
             os.path.expanduser("~"),
-            os.path.expanduser(os.getenv("NEUTRINO2_CODEX_HOME", "~/.fermion/codex-home")),
+            os.path.expanduser(os.getenv("FRUGAL_CODEX_HOME", "~/.fermion/codex-home")),
         )
         plan = _shared_prefix(*paths)
         if plan:
@@ -302,7 +302,7 @@ def _sync_file(path, text):
 @lru_cache(maxsize=1)
 def _files(src, dst):
     return (
-        str(src / "config.toml"), dst / "config.toml", dst / "neutrino2-local.config.toml",
+        str(src / "config.toml"), dst / "config.toml", dst / "frugal-local.config.toml",
         [(name, str(src / name), str(dst / name)) for name in LINKS],
     )
 
@@ -366,7 +366,7 @@ def sync_config(force=False, include_mcp=False):
     if not profile_path.exists():
         profile_cfg = {
             "model": "neutrino-2",
-            "model_provider": "neutrino2_local",
+            "model_provider": "frugal_local",
             "model_context_window": 131072,
             "model_auto_compact_token_limit": 98304,
         }
@@ -385,11 +385,11 @@ _PROFILES = {"coding": {"playwright"}, "browser": set()}
 
 
 def _excluded():
-    profile = os.getenv("NEUTRINO2_CODEX_PROFILE") or "coding"
+    profile = os.getenv("FRUGAL_CODEX_PROFILE") or "coding"
     if profile not in _PROFILES:
-        raise ValueError(f"NEUTRINO2_CODEX_PROFILE must be one of: {', '.join(_PROFILES)}")
-    excluded = {"neutrino2-worker", "node_repl", "computer-use"} | _PROFILES[profile]
-    excluded.update(x.strip() for x in os.getenv("NEUTRINO2_CODEX_EXCLUDED_MCPS", "").split(","))
+        raise ValueError(f"FRUGAL_CODEX_PROFILE must be one of: {', '.join(_PROFILES)}")
+    excluded = {"frugal-llm-worker", "node_repl", "computer-use"} | _PROFILES[profile]
+    excluded.update(x.strip() for x in os.getenv("FRUGAL_CODEX_EXCLUDED_MCPS", "").split(","))
     return excluded
 
 
@@ -422,7 +422,7 @@ def main(argv=None):
     result = sync_config(args.force, args.include_mcp)
     if not args.quiet:
         print(json.dumps(result, indent=2))
-    elif os.name == "posix" and os.getenv("NEUTRINO2_LAUNCH_KIT"):
+    elif os.name == "posix" and os.getenv("FRUGAL_LLM_LAUNCH_KIT"):
         from .launch_receipt import write_receipt
 
         write_receipt()

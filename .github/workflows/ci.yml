@@ -27,7 +27,7 @@ jobs:
       - run: uv run --locked python scripts/verify-install.py
       - if: runner.os != 'Windows'
         run: |
-          sh -n adapters/codex-isolated/codex-neutrino2
+          sh -n adapters/codex-isolated/codex-frugal
           sh -n scripts/apply-local.sh
       - if: runner.os == 'macOS'
-        run: plutil -lint adapters/launchd/com.fermion.neutrino2.plist
+        run: plutil -lint adapters/launchd/com.frugal-llm-forge.server.plist

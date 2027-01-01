@@ -19,5 +19,5 @@ if [ "$dry" = 1 ]; then
 fi
 uv tool install --force --editable "$ROOT"
 BIN=$(uv tool dir --bin)
-"$BIN/neutrino2-kit" --help >/dev/null
-"$(uv tool dir)/neutrino2-agent-kit/bin/python" -m neutrino2_kit.apply_local "$ROOT" "$@"
+"$BIN/frugal-llm" --help >/dev/null
+"$(uv tool dir)/frugal-llm-forge/bin/python" -m frugal_llm_forge.apply_local "$ROOT" "$@"

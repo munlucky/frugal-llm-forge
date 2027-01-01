@@ -1,6 +1,6 @@
 {
-  "schemaVersion": 1,
-  "id": "neutrino-2-fermion-external",
+  "schemaVersion": 2,
+  "id": "apple-m4pro-24gb/neutrino-2-fermion-external",
   "label": "Neutrino-2 26.4B (External Fermion Serve @ 8000)",
   "modelInfo": {
     "family": "Fermion Neutrino-2 (Inkling-2-Mini 26.4B)",
@@ -41,5 +41,13 @@
   },
   "evaluation": {
     "maxTokens": 2048
+  },
+  "hardware": {
+    "chip": "Apple M4 Pro",
+    "unifiedMemoryGB": 24
+  },
+  "backend": "fermion",
+  "benchmarks": {
+    "notes": "docs/m4-pro-24gb-benchmark-notes.md"
   }
 }

@@ -4,15 +4,15 @@ from pathlib import Path
 
 import pytest
 
-from neutrino2_kit import cli
-from neutrino2_kit import setup_clients as clients
+from frugal_llm_forge import cli
+from frugal_llm_forge import setup_clients as clients
 
 
 @pytest.fixture(autouse=True)
 def home(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
-    for name in ("NEUTRINO2_CODEX_HOME", "PRIMARY_CODEX_HOME", "CLAUDE_CONFIG_DIR"):
+    for name in ("FRUGAL_CODEX_HOME", "PRIMARY_CODEX_HOME", "CLAUDE_CONFIG_DIR"):
         monkeypatch.delenv(name, raising=False)
 
 
@@ -31,7 +31,7 @@ def test_print(client, tmp_path, capsys):
     else:
         example = Path("examples") / (client + (".toml" if toml else ".json"))
         assert default == example.read_text(encoding="utf-8")
-        assert "neutrino2-mcp" in default
+        assert "frugal-mcp" in default
     if client not in clients.WRITABLE:
         with pytest.raises(SystemExit):
             cli.main(["setup", client, "--write"])
@@ -59,7 +59,7 @@ def test_merge(client):
     if client == "codex-isolated":
         assert parsed["model"] == "neutrino-2"
     else:
-        assert parsed[key][clients.NAME]["command"] == "neutrino2-mcp"
+        assert parsed[key][clients.NAME]["command"] == "frugal-mcp"
     cli.main(["setup", client, "--write"])
     assert first == path.read_bytes()
     assert [p.read_text() for p in path.parent.glob(path.name + ".bak-*")] == [original]

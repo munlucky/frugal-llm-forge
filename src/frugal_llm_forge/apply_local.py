@@ -36,31 +36,31 @@ def apply(root, reload=False):
     (worker / "logs").mkdir(parents=True, exist_ok=True)
     bindir = home / ".local/bin"
     python = shlex.quote(sys.executable)
-    launcher = shlex.quote(str(ADAPTERS / "codex-isolated/codex-neutrino2"))
-    kit_path = Path(sys.executable).with_name("neutrino2-kit")
+    launcher = shlex.quote(str(ADAPTERS / "codex-isolated/codex-frugal"))
+    kit_path = Path(sys.executable).with_name("frugal-llm")
     if not kit_path.is_file():
         # Source-only runs have no installed console script.
-        kit_path = worker / "neutrino2-kit"
+        kit_path = worker / "frugal-llm"
         source = shlex.quote(str(Path(__file__).resolve().parents[1]))
         replace_file(
             kit_path,
             f'#!/bin/sh\nexport PYTHONPATH={source}${{PYTHONPATH:+:$PYTHONPATH}}\n'
-            f'exec {python} -m neutrino2_kit.cli "$@"\n',
+            f'exec {python} -m frugal_llm_forge.cli "$@"\n',
             executable=True,
         )
     kit = shlex.quote(str(kit_path))
     replace_file(
-        bindir / "codex-neutrino2",
-        f'#!/bin/sh\nexport NEUTRINO2_PYTHON={python} NEUTRINO2_KIT={kit}\nexec sh {launcher} "$@"\n',
+        bindir / "codex-frugal",
+        f'#!/bin/sh\nexport FRUGAL_LLM_PYTHON={python} FRUGAL_LLM_KIT={kit}\nexec sh {launcher} "$@"\n',
         executable=True,
     )
     # Old clients invoke these files through python or uv run --script.
-    for name, cmd in [("neutrino2_worker_mcp", "mcp"), ("neutrino2_lifecycle", "serve")]:
+    for name, cmd in [("frugal_worker_mcp", "mcp"), ("frugal_lifecycle", "serve")]:
         shim = f"""#!/usr/bin/env python3
 import os
 import sys
 if __name__ == "__main__":
-    os.execv({sys.executable!r}, [{sys.executable!r}, "-m", "neutrino2_kit.cli", "{cmd}", *sys.argv[1:]])
+    os.execv({sys.executable!r}, [{sys.executable!r}, "-m", "frugal_llm_forge.cli", "{cmd}", *sys.argv[1:]])
 """
         if cmd == "serve":
             # Older proxies import the lifecycle file under a different Python.
@@ -70,7 +70,7 @@ import json
 import subprocess
 
 def _call(expr):
-    code = "import json; from neutrino2_kit import lifecycle; print(json.dumps(lifecycle." + expr + "))"
+    code = "import json; from frugal_llm_forge import lifecycle; print(json.dumps(lifecycle." + expr + "))"
     return json.loads(subprocess.check_output([{sys.executable!r}, "-c", code]))
 
 def touch_activity():
@@ -86,9 +86,9 @@ def stop_server():
     return _call("stop_server()")
 """
         replace_file(worker / (name + ".py"), shim, executable=True)
-    skill = (ADAPTERS / "skills/neutrino2-worker/SKILL.md").read_text(encoding="utf-8")
+    skill = (ADAPTERS / "skills/frugal-llm-worker/SKILL.md").read_text(encoding="utf-8")
     for base in (".gemini/config", ".claude", ".codex"):
-        replace_file(home / base / "skills/neutrino2-worker/SKILL.md", skill)
+        replace_file(home / base / "skills/frugal-llm-worker/SKILL.md", skill)
     sync_config()
     return service("install", reload=reload)
 

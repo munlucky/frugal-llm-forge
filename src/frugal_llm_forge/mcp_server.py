@@ -1,13 +1,13 @@
 """
-Local Neutrino-2 (26.4B, 131K Fermion-KV) Coding Worker MCP Server.
+Local LLM Coding Worker MCP Server.
 
 Shared stdio MCP worker for Codex, Claude Code, and Antigravity (AGY) so paid
 subscription sessions can stay on their frontier models while offloading
 read-only file analysis, git-diff review, patch drafting, and long-context Q&A
-to local Neutrino-2:
+to local LLM:
 - Read-only file & git-diff tools with bounded streaming reads and [Coverage Notice].
 - Structured git-diff modes (no arbitrary git flag injection) and sensitive-file guardrails.
-- Cross-process file lock paired with single-slot Metal serving.
+- Cross-process file lock paired with single-slot local serving.
 """
 
 from __future__ import annotations
@@ -39,19 +39,14 @@ argparse, ast, asyncio, hashlib, http, httpx, socket, subprocess = map(
     Lazy, ("argparse", "ast", "asyncio", "hashlib", "http", "httpx", "socket", "subprocess")
 )
 
-NEUTRINO2_BASE_URL = os.environ.get("NEUTRINO2_BASE_URL", "http://127.0.0.1:8000/v1").rstrip("/")
-NEUTRINO2_HEALTH_URL = os.environ.get(
-    "NEUTRINO2_HEALTH_URL",
-    NEUTRINO2_BASE_URL[:-3] + "/health"
-    if NEUTRINO2_BASE_URL.endswith("/v1")
-    else NEUTRINO2_BASE_URL + "/health",
-)
-NEUTRINO2_MODEL = os.environ.get("NEUTRINO2_MODEL", "neutrino-2")
-NEUTRINO2_API_KEY = os.environ.get("NEUTRINO2_API_KEY", "fermion-local")
-LOCK_PATH = Path(os.environ.get("NEUTRINO2_LOCK_PATH", Path(gettempdir()) / "neutrino2_worker.lock"))
-LOCK_TIMEOUT_SEC = float(os.environ.get("NEUTRINO2_LOCK_TIMEOUT_SEC", "120"))
-DEFAULT_TIMEOUT_SEC = float(os.environ.get("NEUTRINO2_TIMEOUT_SEC", "600"))
-MAX_CONTEXT_TOKENS = int(os.environ.get("NEUTRINO2_MAX_CONTEXT_TOKENS", "131072"))
+FRUGAL_LLM_BASE_URL = _lifecycle.BASE_URL
+FRUGAL_LLM_HEALTH_URL = _lifecycle.HEALTH_URL
+FRUGAL_LLM_MODEL = _lifecycle.MODEL
+FRUGAL_LLM_API_KEY = os.environ.get("FRUGAL_LLM_API_KEY", "fermion-local")
+LOCK_PATH = Path(os.environ.get("FRUGAL_LLM_LOCK_PATH", Path(gettempdir()) / "frugal_worker.lock"))
+LOCK_TIMEOUT_SEC = float(os.environ.get("FRUGAL_LLM_LOCK_TIMEOUT_SEC", "120"))
+DEFAULT_TIMEOUT_SEC = float(os.environ.get("FRUGAL_LLM_TIMEOUT_SEC", "600"))
+MAX_CONTEXT_TOKENS = int(os.environ.get("FRUGAL_LLM_MAX_CONTEXT_TOKENS", _lifecycle.PROFILE.get("modelInfo", {}).get("contextWindow", 131072)))
 # Fermion allows "low" 1024. The questions we checked needed under 400, and 128 cost accuracy.
 LOW_THINKING_TOKENS = 512
 CHARS_PER_TOKEN_EST = 3.0  # Conservative estimate (code + line numbers + CJK)
@@ -66,7 +61,7 @@ _BLOCKED_FILE_PATTERNS = (
     r"(credentials|secrets?)\.(json|ya?ml|toml|ini|txt)$",
 )
 
-SERVER_NAME = "neutrino2-worker"
+SERVER_NAME = "frugal-llm-worker"
 _TOOLS = []
 
 
@@ -114,8 +109,9 @@ _MAX_SESSION_TURNS = 12
 
 
 def _uses_local_server() -> bool:
-    url = urlsplit(NEUTRINO2_BASE_URL)
-    return url.scheme == "http" and url.netloc in {"127.0.0.1:8000", "localhost:8000"}
+    return _lifecycle.MANAGED and FRUGAL_LLM_BASE_URL in (
+        f"http://127.0.0.1:{_lifecycle.PORT}/v1", f"http://localhost:{_lifecycle.PORT}/v1"
+    )
 
 
 def _cross_process_gpu_lock(timeout_sec: float = LOCK_TIMEOUT_SEC):
@@ -386,7 +382,7 @@ def _read_files_bundle(
 
 
 # Analysis and patch drafting share this text, and so the server's snapshot of the files.
-_FILES_SYSTEM = "You are a fast, precise local coding worker (Neutrino-2 26.4B) for a parent coding agent."
+_FILES_SYSTEM = "You are a fast, precise local coding worker for a parent coding agent."
 _FOCUS_MIN_CHARS = int(6000 * CHARS_PER_TOKEN_EST)
 _FILE_HEADER = r"(?m)^=== FILE: (.*) ===$"
 _EVIDENCE_FORM = (
@@ -649,12 +645,12 @@ class _LocalClient:
         except http.client.HTTPException as exc:
             raise _transport_error(exc) from exc
 
-    def get(self, url):
+    def get(self, url, **kwargs):
         if _direct_origin(url) != self.origin:
             # The health endpoint may be configured independently.
             with httpx.Client(timeout=self.timeout) as client:
-                return client.get(url)
-        return self._request("GET", url)
+                return client.get(url, **kwargs)
+        return self._request("GET", url, **kwargs)
 
     def post(self, url, *, json, headers):
         if not math.isfinite(json.get("temperature", 0.0)):
@@ -677,10 +673,10 @@ def _client_request(operation, timeout, wake):
     origin = None
     stock_httpx, stock_connection = _stock_httpx(), _stock_connection()
     if stock_httpx and not proxies:
-        origin = _direct_origin(NEUTRINO2_BASE_URL)
+        origin = _direct_origin(FRUGAL_LLM_BASE_URL)
     key = (
         os.getpid(), stock_httpx or httpx.Client, stock_connection or http.client.HTTPConnection,
-        NEUTRINO2_BASE_URL, timeout, wake, proxies,
+        FRUGAL_LLM_BASE_URL, timeout, wake, proxies,
     )
     for attempt in range(2):
         if getattr(_clients, "key", None) != key:
@@ -754,7 +750,7 @@ def _without_pins(messages):
             "\n ",
             material,
         )
-        prefix = f"{system}\n{safe}\nSession ID: neutrino2-worker"
+        prefix = f"{system}\n{safe}\nSession ID: frugal-llm-worker"
         if len(prefix) <= _MAX_PREFIX_CHARS:
             return [{"role": "system", "content": prefix}, {"role": "user", "content": task}]
     return [{"role": "system", "content": system}, {"role": "user", "content": f"{material}\n\n{task}"}]
@@ -767,8 +763,8 @@ def _warm_prefix(client, payload, headers):
     system = messages[0]["content"]
     if not _MIN_PREFIX_CHARS <= len(system) <= _MAX_PREFIX_CHARS:
         return
-    origin = _direct_origin(NEUTRINO2_BASE_URL)
-    if origin not in {"127.0.0.1:8000", "localhost:8000"}:
+    origin = _direct_origin(FRUGAL_LLM_BASE_URL)
+    if not origin or not _uses_local_server():
         return
     key = (os.getpid(), origin, payload["model"], hashlib.sha256(system.encode()).digest())
     if key in _WARM_ATTEMPTS:
@@ -797,7 +793,7 @@ def _warm_prefix(client, payload, headers):
             client.close()
 
 
-def _call_neutrino2_sync(
+def _call_frugal_sync(
     messages: list[dict[str, str]],
     reasoning_effort: str = "low",
     max_tokens: int = 2048,
@@ -807,7 +803,7 @@ def _call_neutrino2_sync(
     temp = temperature if temperature is not None else 0.0
 
     payload: dict[str, Any] = {
-        "model": NEUTRINO2_MODEL,
+        "model": FRUGAL_LLM_MODEL,
         "messages": messages,
         "max_tokens": max(64, min(int(max_tokens), 16384)),
         "temperature": temp,
@@ -818,7 +814,7 @@ def _call_neutrino2_sync(
 
     headers = {
         "Content-Type": "application/json",
-        "Authorization": f"Bearer {NEUTRINO2_API_KEY}",
+        "Authorization": f"Bearer {FRUGAL_LLM_API_KEY}",
     }
 
     t_start = time.monotonic()
@@ -828,15 +824,17 @@ def _call_neutrino2_sync(
             lock_wait = t_infer - t_start
             local = _uses_local_server()
 
-            if local and effort == "low":
+            if _lifecycle.BACKEND.name != "fermion":
+                payload.pop("reasoning_effort")
+            elif local and effort == "low":
                 payload["thinking_budget"] = LOW_THINKING_TOKENS
 
             def complete(client):
                 if not (local and _server_pins):
                     payload["messages"] = _without_pins(messages)
-                    if local and _stock_httpx():
+                    if local and _lifecycle.BACKEND.name == "fermion" and _stock_httpx():
                         _warm_prefix(client, payload, headers)
-                return client.post(f"{NEUTRINO2_BASE_URL}/chat/completions", json=payload, headers=headers)
+                return client.post(f"{FRUGAL_LLM_BASE_URL}/chat/completions", json=payload, headers=headers)
 
             resp = _client_request(complete, DEFAULT_TIMEOUT_SEC, local)
             resp.raise_for_status()
@@ -846,14 +844,14 @@ def _call_neutrino2_sync(
     except TimeoutError as exc:
         return f"ERROR: {exc}"
     except (RuntimeError, OSError) as exc:
-        return f"ERROR: Failed to auto-start local Neutrino-2: {exc}"
+        return f"ERROR: Failed to auto-start local LLM: {exc}"
     except _LocalError as exc:
-        return f"ERROR: Backend request failed at {NEUTRINO2_BASE_URL}: {exc}"
+        return f"ERROR: Backend request failed at {FRUGAL_LLM_BASE_URL}: {exc}"
     except httpx.HTTPStatusError as exc:
         body = (exc.response.text or "")[:500]
-        return f"ERROR: Backend HTTP {exc.response.status_code} at {NEUTRINO2_BASE_URL}: {body}"
+        return f"ERROR: Backend HTTP {exc.response.status_code} at {FRUGAL_LLM_BASE_URL}: {body}"
     except httpx.HTTPError as exc:
-        return f"ERROR: Backend request failed at {NEUTRINO2_BASE_URL}: {exc}"
+        return f"ERROR: Backend request failed at {FRUGAL_LLM_BASE_URL}: {exc}"
 
     choice = data["choices"][0]["message"]
     content = (choice.get("content") or "").strip()
@@ -870,21 +868,24 @@ def _call_neutrino2_sync(
 
     return (
         f"{content}\n\n---\n"
-        f"[neutrino2-worker | model={NEUTRINO2_MODEL} | effort={effort} | "
+        f"[frugal-llm-worker | model={FRUGAL_LLM_MODEL} | effort={effort} | "
         f"local_in={in_tok} (cached={cached_tok}) local_out={out_tok} (reasoning={reason_tok}) | "
         f"{tok_s} | wait={lock_wait:.1f}s | infer={infer_sec:.1f}s]"
     )
 
 
 @_tool
-async def neutrino2_health(auto_wake: bool = False) -> str:
-    """Check local Neutrino-2 server status (awake vs on-demand sleeping), KV mode, memory footprint, and 131K capacity."""
+async def frugal_health(auto_wake: bool = False) -> str:
+    """Check local LLM server status (awake vs on-demand sleeping), KV mode, memory footprint, and context capacity."""
 
     def _probe(client):
-        hr = client.get(NEUTRINO2_HEALTH_URL)
+        auth = {"headers": {"Authorization": f"Bearer {FRUGAL_LLM_API_KEY}"}} if os.getenv("FRUGAL_LLM_API_KEY") else {}
+        hr = client.get(FRUGAL_LLM_HEALTH_URL, **(auth if _lifecycle.same_origin() else {}))
         hr.raise_for_status()
-        h = hr.json()
-        mr = client.get(f"{NEUTRINO2_BASE_URL}/models")
+        h = _lifecycle.BACKEND.parse_health(hr.json())
+        if not h:
+            raise ValueError("Backend not ready")
+        mr = hr if FRUGAL_LLM_HEALTH_URL == FRUGAL_LLM_BASE_URL + "/models" else client.get(f"{FRUGAL_LLM_BASE_URL}/models", **auth)
         mr.raise_for_status()
         return h, [m.get("id") for m in mr.json().get("data", [])]
 
@@ -900,17 +901,17 @@ async def neutrino2_health(auto_wake: bool = False) -> str:
         except Exception as exc:
             if not _unreachable(exc):
                 raise
-            if _uses_local_server() and Path(_lifecycle.FERMION_BIN).exists():
+            if _uses_local_server() and _lifecycle.BACKEND.doctor_check():
                 return (
-                    f"SLEEPING (ON-DEMAND READY): local Neutrino-2 is currently idle/stopped to save ~6-7 GB RAM.\n"
-                    f"It will auto-start in ~1s on the next tool call and auto-stop after {_lifecycle.IDLE_STOP_SEC // 60} min idle."
+                    f"SLEEPING (ON-DEMAND READY): local LLM is currently idle/stopped.\n"
+                    f"It will auto-start on the next tool call and auto-stop after {_lifecycle.IDLE_STOP_SEC // 60} min idle."
                 )
-            return f"ERROR: local Neutrino-2 backend unreachable at {NEUTRINO2_BASE_URL}"
+            return f"ERROR: local LLM backend unreachable at {FRUGAL_LLM_BASE_URL}"
 
         return (
-            f"OK (AWAKE): local Neutrino-2 backend reachable at {NEUTRINO2_BASE_URL}\n"
-            f"Models: {models} (target={NEUTRINO2_MODEL})\n"
-            f"Runtime: fermion v{h.get('version')} | KV={h.get('kv_label')} ({h.get('kv_mb')} MB) | "
+            f"OK (AWAKE): local LLM backend reachable at {FRUGAL_LLM_BASE_URL}\n"
+            f"Models: {models} (target={FRUGAL_LLM_MODEL})\n"
+            f"Runtime: {_lifecycle.BACKEND.name} v{h.get('version')} | KV={h.get('kv_label')} ({h.get('kv_mb')} MB) | "
             f"Spec={h.get('spec_label')}\n"
             f"Memory: resident={h.get('resident_gb')} GB | phys_footprint={h.get('phys_footprint_gb')} GB\n"
             f"Context: max_seq={h.get('max_seq')} (worker budget={MAX_CONTEXT_TOKENS}) | "
@@ -922,7 +923,7 @@ async def neutrino2_health(auto_wake: bool = False) -> str:
 
 
 @_tool
-async def neutrino2_analyze_files(
+async def frugal_analyze_files(
     paths: list[str],
     task: str,
     workspace_root: str = "",
@@ -931,7 +932,7 @@ async def neutrino2_analyze_files(
     max_tokens: int = 2048,
     detail: Literal["auto", "full", "focused", "skeleton"] = "auto",
 ) -> str:
-    """Read local files directly from disk (bounded read) and delegate analysis/summarization to local Neutrino-2 (131K).
+    """Read local files directly from disk (bounded read) and delegate analysis/summarization to local LLM.
 
     detail="auto" reads complete files, or for large Python inputs only the definitions that the task names
     (`function`, file.py:123) with their direct dependencies. Name them in the task. "full" always reads complete files.
@@ -976,7 +977,7 @@ async def neutrino2_analyze_files(
     messages = _bundle_messages(_FILES_SYSTEM, label, excerpts if focus else bundle, request)
 
     reply = await _in_thread(
-        _call_neutrino2_sync,
+        _call_frugal_sync,
         messages,
         reasoning_effort,
         max_tokens,
@@ -987,7 +988,7 @@ async def neutrino2_analyze_files(
 
 
 @_tool
-async def neutrino2_review_diff(
+async def frugal_review_diff(
     repo_path: str,
     mode: Literal["working_tree", "staged", "range"] = "working_tree",
     base_ref: str = "HEAD",
@@ -997,7 +998,7 @@ async def neutrino2_review_diff(
     reasoning_effort: str = "medium",
     max_tokens: int = 4096,
 ) -> str:
-    """Run a read-only git diff in repo_path and have local Neutrino-2 perform a structured code review.
+    """Run a read-only git diff in repo_path and have local LLM perform a structured code review.
 
     Structured modes prevent arbitrary git flag injection:
     - 'working_tree': git diff HEAD (unstaged + staged changes vs HEAD)
@@ -1068,7 +1069,7 @@ async def neutrino2_review_diff(
     messages = _bundle_messages(system, f"Git diff ({label})", diff_text, f"Review focus: {focus}")
 
     reply = await _in_thread(
-        _call_neutrino2_sync,
+        _call_frugal_sync,
         messages,
         reasoning_effort,
         max_tokens,
@@ -1080,14 +1081,14 @@ async def neutrino2_review_diff(
 
 
 @_tool
-async def neutrino2_draft_patch(
+async def frugal_draft_patch(
     paths: list[str],
     task: str,
     workspace_root: str = "",
     reasoning_effort: str = "medium",
     max_tokens: int = 8192,
 ) -> str:
-    """Read local files (bounded read) and have Neutrino-2 draft code changes or unit tests as a patch/code blocks.
+    """Read local files (bounded read) and have LLM draft code changes or unit tests as a patch/code blocks.
 
     Read-only: never modifies files on disk. Reports any truncated or unreviewed files in [Coverage Notice].
     """
@@ -1110,7 +1111,7 @@ async def neutrino2_draft_patch(
     )
 
     reply = await _in_thread(
-        _call_neutrino2_sync,
+        _call_frugal_sync,
         messages,
         reasoning_effort,
         max_tokens,
@@ -1120,14 +1121,14 @@ async def neutrino2_draft_patch(
 
 
 @_tool
-async def neutrino2_ask(
+async def frugal_ask(
     prompt: str,
-    system: str = "You are a concise, accurate local coding assistant (Neutrino-2 26.4B).",
+    system: str = "You are a concise, accurate local coding assistant.",
     session_id: str = "",
     reasoning_effort: str = "low",
     max_tokens: int = 2048,
 ) -> str:
-    """Send a general coding/reasoning prompt to local Neutrino-2.
+    """Send a general coding/reasoning prompt to local LLM.
 
     Note on session_id: history is stored in memory for the current stdio worker process only
     (it does not persist across restarts or across different apps). Fermion-KV prefix caching
@@ -1152,12 +1153,12 @@ async def neutrino2_ask(
         messages.extend(history)
     messages.append({"role": "user", "content": prompt})
 
-    reply = await _in_thread(_call_neutrino2_sync, messages, reasoning_effort, max_tokens)
+    reply = await _in_thread(_call_frugal_sync, messages, reasoning_effort, max_tokens)
 
     if session_id and not reply.startswith("ERROR:"):
         if session_id not in _SESSIONS:
             _SESSIONS[session_id] = deque(maxlen=_MAX_SESSION_TURNS * 2)
-        clean_reply = reply.rsplit("\n\n---\n[neutrino2-worker", 1)[0]
+        clean_reply = reply.rsplit("\n\n---\n[frugal-llm-worker", 1)[0]
         _SESSIONS[session_id].append({"role": "user", "content": prompt})
         _SESSIONS[session_id].append({"role": "assistant", "content": clean_reply})
 
@@ -1166,7 +1167,7 @@ async def neutrino2_ask(
 
 def main(argv=None) -> None:
     if sys.argv[1:] if argv is None else argv:
-        argparse.ArgumentParser(description="Run the Neutrino-2 stdio MCP server").parse_args(argv)
+        argparse.ArgumentParser(description="Run the LLM stdio MCP server").parse_args(argv)
     module = sys.modules[__name__]
     if "mcp" in globals():
         module.mcp.run(transport="stdio")

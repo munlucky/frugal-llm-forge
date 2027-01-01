@@ -6,9 +6,9 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from neutrino2_kit import cli
-from neutrino2_kit import lifecycle as life
-from neutrino2_kit.locking import file_lock
+from frugal_llm_forge import cli
+from frugal_llm_forge import lifecycle as life
+from frugal_llm_forge.locking import file_lock
 
 
 def test_lock(tmp_path):
@@ -21,7 +21,7 @@ def test_lock(tmp_path):
                 """
 import sys
 from pathlib import Path
-from neutrino2_kit.locking import file_lock
+from frugal_llm_forge.locking import file_lock
 try:
     with file_lock(Path(sys.argv[1]), 0.1):
         raise AssertionError('lock was not exclusive')
@@ -135,7 +135,7 @@ def test_supervised_start(state, monkeypatch):
     popen.return_value.poll.return_value = None
     monkeypatch.setattr(life.subprocess, "Popen", popen)
     assert life.ensure_running() == health
-    assert popen.call_args.args[0][:4] == [sys.executable, "-m", "neutrino2_kit.lifecycle", "--watchdog"]
+    assert popen.call_args.args[0][:4] == [sys.executable, "-m", "frugal_llm_forge.lifecycle", "--watchdog"]
     assert life.LAST_USED_FILE.exists()
 
 
@@ -152,8 +152,9 @@ def test_owned_stop(state, monkeypatch):
 
 def test_doctor(monkeypatch, capsys):
     monkeypatch.setattr(cli.shutil, "which", lambda name: name if name == "git" else None)
+    monkeypatch.setattr(life.BACKEND, "doctor_check", lambda: False)
     assert cli.main(["doctor"]) == 1
-    assert json.loads(capsys.readouterr().out) == {"fermion": None, "git": "git"}
+    assert json.loads(capsys.readouterr().out) == {"fermion": False, "git": "git"}
 
 
 def test_serve(monkeypatch, capsys):

@@ -16,7 +16,7 @@ CLIENTS = ("claude", "codex", "antigravity", "codex-isolated", "cursor", "windsu
 def main():
     files = [
         *(ROOT / "examples").glob("*"),
-        *(ROOT / "bench-profiles").glob("*.json"),
+        *(ROOT / "profiles").glob("*/*.json"),
         ROOT / "adapters/codex-isolated/codex-models.json",
     ]
     assert len(files) >= 10
@@ -40,25 +40,29 @@ def main():
             exe = scripts / (name + ".exe" if os.name == "nt" else name)
             return subprocess.check_output([str(exe), *args], cwd=home, env=clean, encoding="utf-8")
 
-        for name in ("neutrino2-kit", "neutrino2-mcp", "neutrino2-proxy"):
+        for name in ("frugal-llm", "flf", "frugal-mcp", "frugal-proxy"):
             assert "--help" in run(name, "--help")
+        ids = run("flf", "profiles", "list").splitlines()
+        assert len(ids) >= 4
+        for identifier in ids:
+            assert json.loads(run("flf", "profiles", "show", identifier))["id"] == identifier
         (home / "sample.py").write_text("def read_value():\n    return 42\n", encoding="utf-8")
-        brief = json.loads(run("neutrino2-kit", "brief", "-q", "What does read_value() return?", "sample.py"))
+        brief = json.loads(run("frugal-llm", "brief", "-q", "What does read_value() return?", "sample.py"))
         assert brief["mode"] == "exact" and not brief["gaps"]
         assert brief["evidence"] == [
             {"path": "sample.py", "lines": {"1": "def read_value():", "2": "    return 42"}}
         ]
         for client in CLIENTS:
-            output = run("neutrino2-kit", "setup", client, "--print")
+            output = run("frugal-llm", "setup", client, "--print")
             parsed = (tomllib.loads if client.startswith("codex") else json.loads)(output)
             if client == "codex-isolated":
                 catalog = Path(parsed["model_catalog_json"])
                 assert catalog.resolve().is_relative_to(env.resolve())
                 assert json.loads(catalog.read_text(encoding="utf-8"))["models"][0]["slug"] == "neutrino-2"
-                assert (catalog.parent / "codex-neutrino2").is_file()
-                assert (catalog.parents[1] / "skills/neutrino2-worker/SKILL.md").is_file()
-        plist = run("neutrino2-kit", "service", "--print")
-        assert plistlib.loads(plist.encode())["Label"] == "com.fermion.neutrino2"
+                assert (catalog.parent / "codex-frugal").is_file()
+                assert (catalog.parents[1] / "skills/frugal-llm-worker/SKILL.md").is_file()
+        plist = run("frugal-llm", "service", "--print")
+        assert plistlib.loads(plist.encode())["Label"] == "com.frugal-llm-forge.server"
         print(f"{wheel.name} passed CLI, client and adapter checks")
 
 

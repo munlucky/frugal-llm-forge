@@ -71,7 +71,7 @@ def _store(runtime, folder):
             if old.stem not in names:
                 old.unlink(missing_ok=True)
     except OSError as exc:
-        print(f"[neutrino2-kit] could not store a prompt pin: {exc}", file=sys.stderr)
+        print(f"[frugal-llm] could not store a prompt pin: {exc}", file=sys.stderr)
 
 
 def _recall(runtime, folder):
@@ -94,7 +94,7 @@ def _recall(runtime, folder):
             runtime._conv_spill[path.stem] = {"ids": ids, "path": link, "bytes": size, "used": time.monotonic()}
             runtime.__dict__.setdefault("_pins", {})[_key(ids)] = True
     except (OSError, ValueError) as exc:
-        print(f"[neutrino2-kit] could not load prompt pins: {exc}", file=sys.stderr)
+        print(f"[frugal-llm] could not load prompt pins: {exc}", file=sys.stderr)
 
 
 def install(runtime_class, state_class, version="0"):
@@ -178,7 +178,7 @@ def main():
             raise AttributeError(", ".join(missing))
         install(runtime.ColliderRuntime, server.ServerState, VERSION)
     except (ImportError, AttributeError) as exc:
-        print(f"[neutrino2-kit] prompt pins are off, unsupported Fermion runtime: {exc}", file=sys.stderr)
+        print(f"[frugal-llm] prompt pins are off, unsupported Fermion runtime: {exc}", file=sys.stderr)
     sys.exit(fermion())
 
 

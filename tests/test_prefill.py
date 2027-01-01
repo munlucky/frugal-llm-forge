@@ -6,8 +6,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from neutrino2_kit import focus, lifecycle, pinned_serve
-from neutrino2_kit import mcp_server as worker
+from frugal_llm_forge import focus, lifecycle, pinned_serve
+from frugal_llm_forge import mcp_server as worker
 
 SYSTEM, USER, MODEL, TOOL, END = 1, 2, 3, 4, 5
 
@@ -237,7 +237,7 @@ def capture(monkeypatch):
         sent.effort = effort
         return "answer"
 
-    monkeypatch.setattr(worker, "_call_neutrino2_sync", call)
+    monkeypatch.setattr(worker, "_call_frugal_sync", call)
     monkeypatch.setattr(worker, "_hot_bundles", worker.deque(maxlen=4))
     monkeypatch.setattr(worker, "_server_pins", True)
     monkeypatch.setattr(worker, "_FOCUS_MIN_CHARS", 1000)
@@ -249,7 +249,7 @@ def test_auto_detail(tmp_path, capture):
     path.write_text(SOURCE_A + "\n\ndef other():\n" + "    print('unrelated')\n" * 200)
 
     def analyze(task, **kw):
-        reply = asyncio.run(worker.neutrino2_analyze_files([str(path)], task, **kw))
+        reply = asyncio.run(worker.frugal_analyze_files([str(path)], task, **kw))
         return reply, "\n".join(m["content"] for m in capture[-1])
 
     reply, text = analyze("What does `target_fn` return?")
@@ -260,7 +260,7 @@ def test_auto_detail(tmp_path, capture):
     # The server still holds the complete files now, so they cost less than a new excerpt.
     assert "unrelated" in analyze("What does `target_fn` return?")[1]
     # Patches share the files with the analysis.
-    asyncio.run(worker.neutrino2_draft_patch([str(path)], "Rename it"))
+    asyncio.run(worker.frugal_draft_patch([str(path)], "Rename it"))
     assert capture[-1][:2] == capture[-2][:2]
 
 
@@ -281,7 +281,7 @@ def test_auto_detail(tmp_path, capture):
 def test_fixed_analysis_effort(tmp_path, capture, task, kwargs, effort):
     path = tmp_path / "a.py"
     path.write_text(SOURCE_A)
-    asyncio.run(worker.neutrino2_analyze_files([str(path)], task, **kwargs))
+    asyncio.run(worker.frugal_analyze_files([str(path)], task, **kwargs))
     assert capture.effort == effort
     request = capture[-1][-1]["content"]
     assert task in request and "file:line" in request and "missing definitions" in request
@@ -294,7 +294,7 @@ def test_full_analysis_skips_symbol_selection(tmp_path, monkeypatch, capture):
     path = tmp_path / "a.py"
     path.write_text(SOURCE_A)
     monkeypatch.setattr(focus, "select", lambda *_: pytest.fail("unnecessary selection"))
-    asyncio.run(worker.neutrino2_analyze_files([str(path)], "What does `target_fn` return?", detail="full"))
+    asyncio.run(worker.frugal_analyze_files([str(path)], "What does `target_fn` return?", detail="full"))
     assert "9:     return helper(x)" in capture[-1][1]["content"]
 
 

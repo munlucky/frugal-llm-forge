@@ -15,15 +15,15 @@ case "$SELF" in
     */*) ROOT=${SELF%/*}/ ;;
     *)   ROOT=./ ;;
 esac
-export CODEX_HOME="${NEUTRINO2_CODEX_HOME:-$HOME/.fermion/codex-home}"
-export NEUTRINO2_CODEX_HOME="$CODEX_HOME"
+export CODEX_HOME="${FRUGAL_CODEX_HOME:-$HOME/.fermion/codex-home}"
+export FRUGAL_CODEX_HOME="$CODEX_HOME"
 CODEX_BIN=${CODEX_BIN:-codex}
-HEALTH_URL=${NEUTRINO2_HEALTH_URL:-http://127.0.0.1:8000/health}
-PROXY_PORT=${NEUTRINO2_PROXY_PORT:-8001}
+HEALTH_URL=${FRUGAL_LLM_HEALTH_URL:-http://127.0.0.1:8000/health}
+PROXY_PORT=${FRUGAL_LLM_PROXY_PORT:-8001}
 PROXY_HEALTH_URL="http://127.0.0.1:${PROXY_PORT}/_proxy_health"
 PROXY_LOG="$CODEX_HOME/responses-proxy.log"
-PY_BIN=${NEUTRINO2_PYTHON:-python3}
-KIT=${NEUTRINO2_KIT:-neutrino2-kit}
+PY_BIN=${FRUGAL_LLM_PYTHON:-python3}
+KIT=${FRUGAL_LLM_KIT:-frugal-llm}
 if [ "${1:-}" = "--sync" ]; then
     exec "$KIT" sync --force
 fi
@@ -47,8 +47,8 @@ fi
 case "$proven" in
     0|10) ;;
     *)
-        NEUTRINO2_LAUNCH_KIT=$KIT NEUTRINO2_LAUNCH_PYTHON=$PY_BIN \
-            NEUTRINO2_LAUNCH_PYTHONPATH=${PYTHONPATH:-} "$KIT" sync --quiet ;;
+        FRUGAL_LLM_LAUNCH_KIT=$KIT FRUGAL_LLM_LAUNCH_PYTHON=$PY_BIN \
+            FRUGAL_LLM_LAUNCH_PYTHONPATH=${PYTHONPATH:-} "$KIT" sync --quiet ;;
 esac
 
 check_health() {
@@ -73,7 +73,7 @@ PY
 # Metadata/help queries do not require the backend to be running.
 case "${1:-}" in
     -h|--help|-V|--version|help|version)
-        exec "$CODEX_BIN" --profile neutrino2-local "$@" ;;
+        exec "$CODEX_BIN" --profile frugal-local "$@" ;;
     --status)
         "$PY_BIN" - "$HEALTH_URL" <<'PY'
 import json, sys, urllib.request
@@ -103,7 +103,7 @@ esac
 
 if [ "${1:-}" = "exec" ]; then
     case "${2:-}" in
-        -h|--help) exec "$CODEX_BIN" --profile neutrino2-local "$@" ;;
+        -h|--help) exec "$CODEX_BIN" --profile frugal-local "$@" ;;
     esac
 fi
 
@@ -111,14 +111,14 @@ if [ "$proven" != 0 ]; then
 state=$(check_health)
 case "$state" in
     READY)
-        "$PY_BIN" -c 'from neutrino2_kit.lifecycle import touch_activity; touch_activity()' 2>/dev/null || true ;;
+        "$PY_BIN" -c 'from frugal_llm_forge.lifecycle import touch_activity; touch_activity()' 2>/dev/null || true ;;
     FOREIGN)
         printf 'Port 8000 is occupied by a non-Neutrino-2 service. Refusing to connect.\n' >&2
         exit 69 ;;
     ABSENT|UNHEALTHY)
         printf 'Waking local Neutrino-2 on demand (~1s)...\n' >&2
         if ! "$KIT" serve start >/dev/null; then
-            printf 'Neutrino-2 failed to auto-start. Check ~/.fermion/logs/neutrino2-serve.log\n' >&2
+            printf 'Neutrino-2 failed to auto-start. Check ~/.frugal/logs/fermion-8000.log\n' >&2
             exit 69
         fi ;;
 esac
@@ -159,9 +159,9 @@ fi
 # Force Neutrino-2 model/provider via CLI -c flags (highest precedence in Codex)
 # so no project-local .codex/config.toml can silently switch back to cloud models.
 exec "$CODEX_BIN" \
-    --profile neutrino2-local \
+    --profile frugal-local \
     -c 'model="neutrino-2"' \
-    -c 'model_provider="neutrino2_local"' \
+    -c 'model_provider="frugal_local"' \
     -c 'model_context_window=131072' \
     -c 'model_auto_compact_token_limit=98304' \
     "$@"

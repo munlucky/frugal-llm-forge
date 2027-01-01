@@ -4,16 +4,16 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from neutrino2_kit import mcp_server as worker
+from frugal_llm_forge import mcp_server as worker
 
 
 def test_public_tools():
     assert {t.name for t in asyncio.run(worker.mcp.list_tools())} == {
-        "neutrino2_health",
-        "neutrino2_analyze_files",
-        "neutrino2_review_diff",
-        "neutrino2_draft_patch",
-        "neutrino2_ask",
+        "frugal_health",
+        "frugal_analyze_files",
+        "frugal_review_diff",
+        "frugal_draft_patch",
+        "frugal_ask",
     }
 
 
@@ -44,35 +44,36 @@ def test_read_coverage(tmp_path):
 )
 def test_git_input(tmp_path, args, monkeypatch):
     monkeypatch.setattr(worker, "_run_git_diff_bounded", lambda *_: pytest.fail("unexpected git diff"))
-    assert asyncio.run(worker.neutrino2_review_diff(str(tmp_path), **args)).startswith("ERROR:")
+    assert asyncio.run(worker.frugal_review_diff(str(tmp_path), **args)).startswith("ERROR:")
 
 
 def test_request(monkeypatch, tmp_path):
     monkeypatch.setattr(worker, "LOCK_PATH", tmp_path / "lock")
-    monkeypatch.setattr(worker, "NEUTRINO2_BASE_URL", "http://127.0.0.1:8000/v1")
-    lifecycle = MagicMock()
+    monkeypatch.setattr(worker, "FRUGAL_LLM_BASE_URL", "http://127.0.0.1:8000/v1")
+    lifecycle = MagicMock(PORT=8000, MANAGED=True)
+    lifecycle.BACKEND.name = "fermion"
     monkeypatch.setattr(worker, "_lifecycle", lifecycle)
     client = MagicMock()
     monkeypatch.setattr(worker.httpx, "Client", client)
     post = client.return_value.__enter__.return_value.post
     post.return_value.json.return_value = {"choices": [{"message": {"content": "answer"}}]}
-    answer = worker._call_neutrino2_sync([], max_tokens=99999)
+    answer = worker._call_frugal_sync([], max_tokens=99999)
     lifecycle.ensure_running.assert_called_once()
     assert answer.startswith("answer")
     payload = post.call_args.kwargs["json"]
     assert payload["max_tokens"] == 16384
     assert payload["temperature"] == 0 and payload["reasoning_effort"] == "low"
     assert payload["thinking_budget"] == worker.LOW_THINKING_TOKENS
-    worker._call_neutrino2_sync([], reasoning_effort="medium")
+    worker._call_frugal_sync([], reasoning_effort="medium")
     assert "thinking_budget" not in post.call_args.kwargs["json"]
 
 
 def test_session_history(monkeypatch):
     monkeypatch.setattr(worker, "_SESSIONS", {})
-    invoke = MagicMock(return_value="answer\n\n---\n[neutrino2-worker metadata]")
-    monkeypatch.setattr(worker, "_call_neutrino2_sync", invoke)
+    invoke = MagicMock(return_value="answer\n\n---\n[frugal-llm-worker metadata]")
+    monkeypatch.setattr(worker, "_call_frugal_sync", invoke)
     for prompt in ("first", "second"):
-        asyncio.run(worker.neutrino2_ask(prompt=prompt, session_id="demo"))
+        asyncio.run(worker.frugal_ask(prompt=prompt, session_id="demo"))
     messages = invoke.call_args.args[0]
     assert [item["content"] for item in messages[-3:]] == ["first", "answer", "second"]
 
@@ -83,14 +84,14 @@ def test_session_history(monkeypatch):
 )
 def test_retry_skips_timeout(monkeypatch, tmp_path, error, attempts):
     monkeypatch.setattr(worker, "LOCK_PATH", tmp_path / "lock")
-    monkeypatch.setattr(worker, "NEUTRINO2_BASE_URL", "http://127.0.0.1:8000/v1")
+    monkeypatch.setattr(worker, "FRUGAL_LLM_BASE_URL", "http://127.0.0.1:8000/v1")
     monkeypatch.setattr(worker, "_clients", threading.local())
     monkeypatch.setattr(worker, "_lifecycle", MagicMock())
     monkeypatch.setattr(worker, "getproxies_environment", dict)
     connection = MagicMock()
     connection.return_value.getresponse.side_effect = error
     monkeypatch.setattr(worker.http.client, "HTTPConnection", connection)
-    assert worker._call_neutrino2_sync([]).startswith("ERROR: Backend request failed")
+    assert worker._call_frugal_sync([]).startswith("ERROR: Backend request failed")
     assert connection.return_value.request.call_count == attempts
     assert connection.return_value.close.call_count == attempts
 

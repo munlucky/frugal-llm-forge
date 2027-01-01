@@ -1,5 +1,5 @@
 # Usage: launch-check.pl RECEIPT sync|run KIT PYTHON HEALTH_URL PROXY_PORT
-# Repeats every observation recorded by neutrino2_kit/launch_receipt.py, then asks both
+# Repeats every observation recorded by frugal_llm_forge/launch_receipt.py, then asks both
 # services for their health. Exit 0: config current, services ready. Exit 10: config
 # current only. Anything else: unknown, so the launcher must do the full work.
 # No modules: loading them would cost more than the checks. The receipt is data only.
@@ -20,7 +20,7 @@ sub content {
 my @info = lstat $receipt or exit 1;
 exit 1 unless -f _ && $info[4] == $> && !($info[2] & 077);
 my $data = content($receipt);
-$data =~ /\Aneutrino2-launch-1 (\d{1,9})\n/ or exit 1;
+$data =~ /\Afrugal-launch-1 (\d{1,9})\n/ or exit 1;
 my ($start, $size) = ($+[0], $1);
 exit 1 unless length($data) == $start + 2 * $size;
 my $body = substr($data, $start, $size);
@@ -78,7 +78,7 @@ sub get {
         socket(my $s, 2, 1, 6) or die;
         connect($s, $address) or die;
         my $request = "GET $path HTTP/1.1\r\nHost: 127.0.0.1:$to\r\nAccept: */*\r\n"
-            . "User-Agent: neutrino2-launch\r\nConnection: close\r\n\r\n";
+            . "User-Agent: frugal-launch\r\nConnection: close\r\n\r\n";
         syswrite($s, $request) == length $request or die;
         my ($in, $head, $length) = ('');
         while (1) {

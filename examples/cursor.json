@@ -1,7 +1,7 @@
 {
   "mcpServers": {
-    "neutrino2-worker": {
-      "command": "neutrino2-mcp",
+    "frugal-llm-worker": {
+      "command": "frugal-mcp",
       "args": []
     }
   }

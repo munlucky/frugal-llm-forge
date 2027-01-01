@@ -11,15 +11,15 @@ from .sync_config import isolated_home, local_config, primary_home
 
 WRITABLE = ("claude", "codex", "antigravity", "codex-isolated")
 CLIENTS = (*WRITABLE, "cursor", "windsurf", "opencode", "generic")
-NAME = "neutrino2-worker"
+NAME = "frugal-llm-worker"
 
 
 def snippet(client):
     if client == "codex-isolated":
         return local_config()
     if client == "opencode":
-        return {"mcp": {NAME: {"type": "local", "command": ["neutrino2-mcp"], "enabled": True}}}
-    entry = {"command": "neutrino2-mcp", "args": []}
+        return {"mcp": {NAME: {"type": "local", "command": ["frugal-mcp"], "enabled": True}}}
+    entry = {"command": "frugal-mcp", "args": []}
     if client == "claude":
         entry["type"] = "stdio"
     return {"mcp_servers" if client == "codex" else "mcpServers": {NAME: entry}}

@@ -1,0 +1,84 @@
+{
+  "schemaVersion": 2,
+  "hardware": {
+    "os": "Windows AMD64",
+    "cpu": "Ryzen 7 5700G",
+    "ramGB": 64,
+    "gpu": "RTX 2070",
+    "vramGB": 8,
+    "cuda": "12.4"
+  },
+  "backend": "llama_cpp",
+  "runtimeInfo": {
+    "version": "b13876"
+  },
+  "modelInfo": {
+    "contextWindow": 32768,
+    "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+    "quantization": "UD-IQ4_XS",
+    "sizeGB": 32.04,
+    "path": "Qwen4-35B-A3B-UD-IQ4_XS.gguf"
+  },
+  "lifecycle": {
+    "mode": "managed-process",
+    "port": 8080,
+    "args": [
+      "-ngl",
+      "99",
+      "-cmoe",
+      "--moe-cache-fit",
+      "--spec-type",
+      "draft-mtp",
+      "--spec-draft-n-max",
+      "2",
+      "-fa",
+      "on",
+      "-ctk",
+      "q8_0",
+      "-ctv",
+      "q8_0",
+      "-c",
+      "32768",
+      "-np",
+      "1",
+      "-b",
+      "2048",
+      "-ub",
+      "1024",
+      "-t",
+      "8",
+      "-tb",
+      "16"
+    ]
+  },
+  "health": {
+    "url": "http://127.0.0.1:8080/health",
+    "startupTimeoutMs": 180000
+  },
+  "inference": {
+    "baseUrl": "http://127.0.0.1:8080/v1",
+    "model": "qwen4-35b-a3b",
+    "temperature": 0
+  },
+  "benchmarks": {
+    "date": "2027-01-01",
+    "correct": 3,
+    "questions": 3,
+    "hotDecodeTps": [
+      47.77,
+      48.19
+    ],
+    "mtpAcceptance": 0.896,
+    "thinkingTps": 45.98,
+    "analysisSeconds": 32.77,
+    "codeDecodeTps": [
+      12,
+      16
+    ],
+    "codePrefillTps": [
+      297,
+      350
+    ]
+  },
+  "id": "win-rtx2070-8gb-ram64gb/qwen4-35b-a3b-llamacpp"
+}

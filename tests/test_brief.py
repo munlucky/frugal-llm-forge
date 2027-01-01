@@ -1,12 +1,13 @@
 import json
+import sys
 from pathlib import Path
 
 import pytest
 
-from neutrino2_kit import brief, cli
+from frugal_llm_forge import brief, cli
 
 REAL_PROPOSE = brief._propose
-PROXY = "src/neutrino2_kit/responses_proxy.py"
+PROXY = "src/frugal_llm_forge/responses_proxy.py"
 QUESTION = "When does the proxy retry, including timeouts?"
 EXACT = "In _exchange, " + QUESTION
 PROPOSAL = "[201,206,210,212,220,222]"
@@ -33,7 +34,7 @@ def offline(monkeypatch):
 )
 def test_branch_coverage(capsys, monkeypatch, question, mode, expected):
     source = Path(PROXY).read_text()
-    assert len(source) == 18688
+    assert len(source) == 19131
     calls = []
 
     def propose(prompt):
@@ -72,7 +73,13 @@ def test_guard(tmp_path, monkeypatch, capsys, path):
     monkeypatch.chdir(tmp_path)
     outside = tmp_path.parent / "outside"
     outside.write_text("PRIVATE")
-    Path("link").symlink_to(outside)
+    if path == "link":
+        try:
+            Path("link").symlink_to(outside)
+        except OSError as exc:
+            if sys.platform == "win32" and exc.winerror == 1314:
+                pytest.skip("Windows symlink privilege required")
+            raise
     Path(".aws").mkdir()
     for name in (".env", "key.pem", ".aws/config"):
         Path(name).write_text("PRIVATE")
@@ -92,8 +99,8 @@ def test_guard(tmp_path, monkeypatch, capsys, path):
         "PRIVATE",
         "[1,0]",
         "[-1]",
-        "[1,498]",
-        "[1,198]",
+        f"[1,{len(Path(PROXY).read_text().splitlines()) + 1}]",
+        f"[1,{Path(PROXY).read_text().splitlines().index('') + 1}]",
         "[2,2]",
         "[true]",
         "[1.0]",
@@ -224,7 +231,7 @@ def test_transport(case, tmp_path, monkeypatch, capsys):
 
     monkeypatch.setattr(brief, "_propose", REAL_PROPOSE)
     base = "http://example.invalid/v1" if case == "remote" else "http://127.0.0.1:8000/v1"
-    monkeypatch.setattr(brief.worker, "NEUTRINO2_BASE_URL", base)
+    monkeypatch.setattr(brief.worker, "FRUGAL_LLM_BASE_URL", base)
     monkeypatch.setattr(brief.worker, "LOCK_PATH", tmp_path / "brief.lock")
     calls = []
     client = httpx.Client

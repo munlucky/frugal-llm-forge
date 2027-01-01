@@ -11,19 +11,19 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from neutrino2_kit import mcp_catalog, mcp_fast
-from neutrino2_kit import mcp_server as worker
-from neutrino2_kit.files import ADAPTERS
+from frugal_llm_forge import mcp_catalog, mcp_fast
+from frugal_llm_forge import mcp_server as worker
+from frugal_llm_forge.files import ADAPTERS
 
 posix = pytest.mark.skipif(os.name == "nt", reason="POSIX shortcut")
-SDK = "from neutrino2_kit import mcp_server; mcp_server.mcp.run('stdio')"
-FAST = "import sys; from neutrino2_kit.cli import main; main(['mcp']); print('mcp' in sys.modules, file=sys.stderr)"
+SDK = "from frugal_llm_forge import mcp_server; mcp_server.mcp.run('stdio')"
+FAST = "import sys; from frugal_llm_forge.cli import main; main(['mcp']); print('mcp' in sys.modules, file=sys.stderr)"
 HELLO = {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "x", "version": "1"}}
 COMMON = [("ping", {})] + [(name, {}) for name in mcp_fast._LISTS] + [
-    ("tools/call", {"name": "neutrino2_analyze_files", "arguments": {"paths": ["/nope"], "task": "t"}}),
+    ("tools/call", {"name": "frugal_analyze_files", "arguments": {"paths": ["/nope"], "task": "t"}}),
 ]
 RARE = [
-    ("tools/call", {"name": "neutrino2_ask", "arguments": {"prompt": 5}}),
+    ("tools/call", {"name": "frugal_ask", "arguments": {"prompt": 5}}),
     ("tools/call", {"name": "nope", "arguments": {}}),
     ("no/such", {}),
 ]
@@ -46,7 +46,7 @@ def session(code, calls):
 
 @pytest.mark.skipif(sys.version_info >= (3, 13), reason="docstrings are stored differently")
 def test_catalog_is_current():
-    message = "Run `python -m neutrino2_kit.mcp_fast` and commit mcp_catalog.py"
+    message = "Run `python -m frugal_llm_forge.mcp_fast` and commit mcp_catalog.py"
     assert mcp_catalog.SIGNATURE == mcp_fast.signature(worker), message
     assert mcp_fast._installed(mcp_catalog.VERSIONS), message
 
@@ -64,7 +64,7 @@ def test_mcp_matches_sdk():
 @pytest.mark.parametrize("error, posts", [(TimeoutError("slow"), 1), (ConnectionResetError("reset"), 2)])
 def test_warm_prefix_failure(monkeypatch, error, posts):
     """A timed out warm-up must not be followed by the completion. Other failures are ignored."""
-    monkeypatch.setattr(worker, "NEUTRINO2_BASE_URL", "http://127.0.0.1:8000/v1")
+    monkeypatch.setattr(worker, "FRUGAL_LLM_BASE_URL", "http://127.0.0.1:8000/v1")
     monkeypatch.setattr(worker, "_WARM_ATTEMPTS", set())
     client = worker._LocalClient("127.0.0.1:8000", 1)
     connect = MagicMock(side_effect=error)
@@ -104,7 +104,7 @@ def launch(tmp_path, monkeypatch):
     (tmp_path / "tmp").mkdir()
     kit = tmp_path / "kit"
     kit.write_text(
-        f'#!/bin/sh\necho "$@" >> "$HOME/actions"\nexec "{sys.executable}" -m neutrino2_kit.cli "$@"\n'
+        f'#!/bin/sh\necho "$@" >> "$HOME/actions"\nexec "{sys.executable}" -m frugal_llm_forge.cli "$@"\n'
     )
     codex = tmp_path / "codex"
     codex.write_text('#!/bin/sh\necho "$@"\n')
@@ -113,15 +113,15 @@ def launch(tmp_path, monkeypatch):
     port = str(server.server_port)
     for name, value in {
         "HOME": home, "TMPDIR": tmp_path / "tmp", "PRIMARY_CODEX_HOME": home / ".codex",
-        "NEUTRINO2_CODEX_HOME": home / "isolated", "NEUTRINO2_HEALTH_URL": f"http://127.0.0.1:{port}/health",
-        "NEUTRINO2_PORT": port, "NEUTRINO2_PROXY_PORT": port, "NEUTRINO2_KIT": kit,
-        "NEUTRINO2_PYTHON": sys.executable, "CODEX_BIN": codex, "FERMION_BIN": "/nonexistent",
+        "FRUGAL_CODEX_HOME": home / "isolated", "FRUGAL_LLM_HEALTH_URL": f"http://127.0.0.1:{port}/health",
+        "FRUGAL_LLM_PORT": port, "FRUGAL_LLM_PROXY_PORT": port, "FRUGAL_LLM_KIT": kit,
+        "FRUGAL_LLM_PYTHON": sys.executable, "CODEX_BIN": codex, "FERMION_BIN": "/nonexistent",
     }.items():
         monkeypatch.setenv(name, str(value))
 
     def run():
         (home / "actions").write_text("")
-        script = ADAPTERS / "codex-isolated/codex-neutrino2"
+        script = ADAPTERS / "codex-isolated/codex-frugal"
         result = subprocess.run(["sh", str(script), "a b"], capture_output=True, text=True, check=False)
         return result.returncode, (home / "actions").read_text().splitlines()
 

@@ -8,18 +8,19 @@ import time
 from pathlib import Path
 from xml.sax.saxutils import escape
 
-from . import lifecycle
 from .files import ADAPTERS, replace_file
 
-LABEL = "com.fermion.neutrino2"
+LABEL = "com.frugal-llm-forge.server"
 BOOTSTRAP_TRIES = 20
 ACTIONS = ("print", "install", "uninstall", "start", "stop", "restart", "reload", "status")
 
 
 def render():
+    from . import lifecycle
+
     template = (ADAPTERS / "launchd" / (LABEL + ".plist")).read_text(encoding="utf-8")
-    entry = "\n".join(f"\t\t<string>{escape(part)}</string>" for part in lifecycle.fermion_entry())
-    text = template.replace("__HOME__", escape(str(Path.home()))).replace("\t\t<string>__FERMION__</string>", entry)
+    entry = "\n".join(f"\t\t<string>{escape(part)}</string>" for part in lifecycle.serve_command())
+    text = template.replace("__HOME__", escape(str(Path.home()))).replace("\t\t<string>__COMMAND__</string>", entry)
     plistlib.loads(text.encode())
     return text
 
@@ -30,7 +31,7 @@ def service(action, dry_run=False, reload=False):
         return 0
     if sys.platform != "darwin":
         print(
-            "LaunchAgent management requires macOS. Use neutrino2-kit serve or your native service manager."
+            "LaunchAgent management requires macOS. Use frugal-llm serve or your native service manager."
         )
         return 0
     path = Path.home() / "Library/LaunchAgents" / (LABEL + ".plist")

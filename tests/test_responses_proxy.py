@@ -5,7 +5,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from neutrino2_kit import responses_proxy as proxy
+from frugal_llm_forge import responses_proxy as proxy
 
 
 def request():
@@ -46,7 +46,8 @@ def test_roundtrip(monkeypatch, stream):
     body = json.dumps(request()).encode()
     h.headers = {"Content-Length": str(len(body))}
     h.rfile = io.BytesIO(body)
-    lifecycle = MagicMock()
+    lifecycle = MagicMock(PORT=8000, MANAGED=True)
+    lifecycle.BACKEND.name = "fermion"
     monkeypatch.setattr(proxy, "_lifecycle", lifecycle)
     connection = MagicMock()
     monkeypatch.setattr(proxy.http.client, "HTTPConnection", connection)

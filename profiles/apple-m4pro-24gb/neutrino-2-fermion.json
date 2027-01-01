@@ -1,10 +1,7 @@
 {
-  "schemaVersion": 1,
-  "id": "neutrino-2-fermion-131k",
+  "schemaVersion": 2,
+  "id": "apple-m4pro-24gb/neutrino-2-fermion",
   "label": "Neutrino-2 26.4B (Fermion-KV Compact 131K, effort=low)",
-  "variables": {
-    "FERMION_BIN": "fermion"
-  },
   "modelInfo": {
     "family": "Fermion Neutrino-2 (Inkling-2-Mini 26.4B)",
     "parameterClass": "26.4B",
@@ -24,29 +21,20 @@
   },
   "lifecycle": {
     "mode": "managed-process",
-    "start": {
-      "command": "${FERMION_BIN}",
-      "args": [
-        "serve",
-        "neutrino-2",
-        "--host",
-        "127.0.0.1",
-        "--port",
-        "8441",
-        "--ctx",
-        "131k",
-        "--kv",
-        "auto",
-        "--effort",
-        "low",
-        "--temperature",
-        "0",
-        "--max-new-ceiling",
-        "16384"
-      ],
-      "timeoutMs": 180000
-    },
-    "stopGraceMs": 5000
+    "host": "127.0.0.1",
+    "port": 8441,
+    "args": [
+      "--ctx",
+      "131k",
+      "--kv",
+      "auto",
+      "--effort",
+      "low",
+      "--temperature",
+      "0",
+      "--max-new-ceiling",
+      "16384"
+    ]
   },
   "health": {
     "url": "http://127.0.0.1:8441/health",
@@ -68,5 +56,13 @@
   },
   "evaluation": {
     "maxTokens": 2048
+  },
+  "hardware": {
+    "chip": "Apple M4 Pro",
+    "unifiedMemoryGB": 24
+  },
+  "backend": "fermion",
+  "benchmarks": {
+    "notes": "docs/m4-pro-24gb-benchmark-notes.md"
   }
 }

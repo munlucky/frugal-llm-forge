@@ -15,7 +15,7 @@ def main(argv=None):
     parser.add_argument("--symbol")
     parser.add_argument("paths", nargs="+")
     args = parser.parse_args(argv)
-    cmd = ["neutrino2-kit", "brief", f"--question={args.question}"]
+    cmd = ["frugal-llm", "brief", f"--question={args.question}"]
     if args.symbol is not None:
         cmd.append(f"--symbol={args.symbol}")
     cmd.extend(["--", *args.paths])

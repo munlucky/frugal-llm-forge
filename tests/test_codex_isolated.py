@@ -9,8 +9,8 @@ from unittest.mock import MagicMock
 import pytest
 import tomlkit
 
-from neutrino2_kit import apply_local, cli, service, sync_config
-from neutrino2_kit.files import ADAPTERS
+from frugal_llm_forge import apply_local, cli, service, sync_config
+from frugal_llm_forge.files import ADAPTERS
 
 
 @pytest.fixture(autouse=True)
@@ -20,9 +20,9 @@ def home(tmp_path, monkeypatch):
     for key in ("HOME", "USERPROFILE"):
         monkeypatch.setenv(key, str(home))
     monkeypatch.setenv("PRIMARY_CODEX_HOME", str(home / ".codex"))
-    monkeypatch.setenv("NEUTRINO2_CODEX_HOME", str(home / "isolated"))
-    monkeypatch.setenv("NEUTRINO2_CODEX_EXCLUDED_MCPS", "blocked, another")
-    monkeypatch.delenv("NEUTRINO2_PROXY_PORT", raising=False)
+    monkeypatch.setenv("FRUGAL_CODEX_HOME", str(home / "isolated"))
+    monkeypatch.setenv("FRUGAL_CODEX_EXCLUDED_MCPS", "blocked, another")
+    monkeypatch.delenv("FRUGAL_LLM_PROXY_PORT", raising=False)
     return home
 
 
@@ -38,7 +38,7 @@ def test_sync(home, monkeypatch):
         "hooks": {"state": {str(src / "hooks.json") + ":event": {"enabled": True}}},
         "mcp_servers": {
             name: {"command": "tool"}
-            for name in ("ok", "blocked", "another", "neutrino2-worker", "node_repl", "computer-use")
+            for name in ("ok", "blocked", "another", "frugal-llm-worker", "node_repl", "computer-use")
         },
     }
     config["mcp_servers"]["missing"] = {"args": ["--script", str(src / "missing")]}
@@ -50,30 +50,30 @@ def test_sync(home, monkeypatch):
     parsed = tomllib.loads((dst / "config.toml").read_text(encoding="utf-8"))
     assert parsed["model"] == "neutrino-2"
     assert "profiles" not in parsed
-    profile = tomllib.loads((dst / "neutrino2-local.config.toml").read_text(encoding="utf-8"))
+    profile = tomllib.loads((dst / "frugal-local.config.toml").read_text(encoding="utf-8"))
     assert profile["model"] == "neutrino-2"
-    assert profile["model_provider"] == "neutrino2_local"
+    assert profile["model_provider"] == "frugal_local"
     assert parsed["approval_policy"] == "on-request"
     assert parsed["agents"] == {"enabled": False}
     assert parsed["projects"][str(home)]["trust_level"] == "untrusted"
     assert parsed["projects"][str(home / "work")]["trust_level"] == "trusted"
     assert str(dst / "hooks.json") + ":event" in parsed["hooks"]["state"]
     assert not sync_config.sync_config()["changed"]
-    monkeypatch.setenv("NEUTRINO2_CODEX_EXCLUDED_MCPS", "ok")
+    monkeypatch.setenv("FRUGAL_CODEX_EXCLUDED_MCPS", "ok")
     assert sync_config.sync_config()["synced_mcps"] == ["blocked", "another"]
     assert (src / "config.toml").read_text(encoding="utf-8") == original
 
 
 def test_primary_guard(home, monkeypatch):
-    monkeypatch.setenv("NEUTRINO2_CODEX_HOME", str(home / ".codex"))
+    monkeypatch.setenv("FRUGAL_CODEX_HOME", str(home / ".codex"))
     with pytest.raises(ValueError):
         sync_config.sync_config()
 
 
 def test_plist_template_is_valid_before_rendering():
-    template = plistlib.loads((ADAPTERS / "launchd/com.fermion.neutrino2.plist").read_bytes())
-    assert template["ProgramArguments"][:2] == ["__FERMION__", "serve"]
-    assert "__FERMION__" not in service.render()
+    template = plistlib.loads((ADAPTERS / "launchd/com.frugal-llm-forge.server.plist").read_bytes())
+    assert template["ProgramArguments"] == ["__COMMAND__"]
+    assert "__COMMAND__" not in service.render()
 
 
 def test_service(home, monkeypatch, capsys):
@@ -92,7 +92,7 @@ def test_service(home, monkeypatch, capsys):
     assert not list(home.iterdir())
     launch.assert_not_called()
     cli.main(["service", "install", "--reload"])
-    path = home / "Library/LaunchAgents/com.fermion.neutrino2.plist"
+    path = home / "Library/LaunchAgents/com.frugal-llm-forge.server.plist"
     assert plistlib.loads(path.read_bytes()) == rendered
     assert [c.args[0][1] for c in launch.call_args_list] == ["bootout", "bootstrap", "kickstart"]
     cli.main(["service", "uninstall"])
@@ -111,7 +111,7 @@ def test_apply_twice(tmp_path, home, monkeypatch):
     (old / "skills").mkdir()
     (old / "skills/local").write_text("keep")
     (home / ".fermion").mkdir()
-    shim = home / ".fermion/neutrino2_worker_mcp.py"
+    shim = home / ".fermion/frugal_worker_mcp.py"
     shim.symlink_to(root / "old-worker")
     monkeypatch.setattr(apply_local, "service", MagicMock(return_value=0))
     for _ in range(2):
@@ -124,15 +124,15 @@ def test_apply_twice(tmp_path, home, monkeypatch):
     assert (dst / "skills").is_symlink()
     assert not shim.is_symlink()
     for base in (".gemini/config", ".claude", ".codex"):
-        assert (home / base / "skills/neutrino2-worker/SKILL.md").is_file()
-    for name in ("neutrino2_worker_mcp.py", "neutrino2_lifecycle.py"):
+        assert (home / base / "skills/frugal-llm-worker/SKILL.md").is_file()
+    for name in ("frugal_worker_mcp.py", "frugal_lifecycle.py"):
         subprocess.run([sys.executable, str(shim.with_name(name)), "--help"], check=True)
     fake = tmp_path / "codex"
     fake.write_text('#!/bin/sh\necho "$CODEX_HOME" "$@"\n')
     fake.chmod(0o755)
     monkeypatch.setenv("CODEX_BIN", str(fake))
-    output = subprocess.check_output([str(home / ".local/bin/codex-neutrino2"), "--help"], text=True)
-    assert str(dst) + " --profile neutrino2-local --help" in output
+    output = subprocess.check_output([str(home / ".local/bin/codex-frugal"), "--help"], text=True)
+    assert str(dst) + " --profile frugal-local --help" in output
 
 
 @pytest.mark.skipif(not shutil.which("sh"), reason="shell required")
@@ -157,16 +157,16 @@ def test_launcher_routing(tmp_path, home, monkeypatch):
         tool.write_text("#!/bin/sh\n" + script + "\n")
         tool.chmod(0o755)
     monkeypatch.setenv("PATH", str(tools) + os.pathsep + os.environ["PATH"])
-    monkeypatch.setenv("NEUTRINO2_KIT", "kit")
-    monkeypatch.setenv("NEUTRINO2_PYTHON", "probe")
+    monkeypatch.setenv("FRUGAL_LLM_KIT", "kit")
+    monkeypatch.setenv("FRUGAL_LLM_PYTHON", "probe")
     monkeypatch.setenv("CODEX_BIN", "codex")
     monkeypatch.setenv("STATE", "FOREIGN")
-    args = ["sh", str(ADAPTERS / "codex-isolated/codex-neutrino2"), "exec", "test"]
+    args = ["sh", str(ADAPTERS / "codex-isolated/codex-frugal"), "exec", "test"]
     assert subprocess.run(args, check=False).returncode == 69
     assert not (home / "probes").exists()
     monkeypatch.setenv("STATE", "ABSENT")
     output = subprocess.check_output(args, text=True)
-    assert 'model="neutrino-2"' in output and 'model_provider="neutrino2_local"' in output
+    assert 'model="neutrino-2"' in output and 'model_provider="frugal_local"' in output
     assert (home / "actions").read_text().splitlines() == ["sync --quiet", "sync --quiet", "serve start"]
     assert "127.0.0.1:8001/_proxy_health" in (home / "probes").read_text()
 
@@ -195,11 +195,11 @@ def test_reload_waits_for_the_old_server(home, monkeypatch, failures):
 
 
 def test_codex_profile(monkeypatch):
-    monkeypatch.delenv("NEUTRINO2_CODEX_EXCLUDED_MCPS", raising=False)
-    monkeypatch.delenv("NEUTRINO2_CODEX_PROFILE", raising=False)
+    monkeypatch.delenv("FRUGAL_CODEX_EXCLUDED_MCPS", raising=False)
+    monkeypatch.delenv("FRUGAL_CODEX_PROFILE", raising=False)
     assert "playwright" in sync_config._excluded()
-    monkeypatch.setenv("NEUTRINO2_CODEX_PROFILE", "browser")
+    monkeypatch.setenv("FRUGAL_CODEX_PROFILE", "browser")
     assert "playwright" not in sync_config._excluded()
-    monkeypatch.setenv("NEUTRINO2_CODEX_PROFILE", "typo")
+    monkeypatch.setenv("FRUGAL_CODEX_PROFILE", "typo")
     with pytest.raises(ValueError):
         sync_config._excluded()

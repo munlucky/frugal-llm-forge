@@ -12,9 +12,9 @@ _source = Path(__file__).resolve().parents[1]
 if _source.name == "src" and (_source.parent / "adapters/__init__.py").is_file():
     ADAPTERS = _source.parent / "adapters"
 else:
-    import neutrino2_adapters
+    import frugal_adapters
 
-    ADAPTERS = Path(neutrino2_adapters.__file__).parent
+    ADAPTERS = Path(frugal_adapters.__file__).parent
 
 
 def backup_path(path):

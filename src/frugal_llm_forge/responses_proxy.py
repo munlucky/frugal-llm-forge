@@ -30,9 +30,9 @@ import msgspec
 
 from . import lifecycle as _lifecycle
 
-UPSTREAM_HOST = os.environ.get("NEUTRINO2_UPSTREAM_HOST", "127.0.0.1")
-UPSTREAM_PORT = int(os.environ.get("NEUTRINO2_UPSTREAM_PORT", "8000"))
-
+UPSTREAM = urlsplit(_lifecycle.BASE_URL)
+UPSTREAM_HOST = UPSTREAM.hostname
+UPSTREAM_PORT = UPSTREAM.port or (443 if UPSTREAM.scheme == "https" else 80)
 
 def rewrite_request_body(body: dict[str, Any]) -> tuple[dict[str, Any], dict[str, tuple[str, str]]]:
     flat_to_ns: dict[str, tuple[str, str]] = {}
@@ -185,7 +185,8 @@ class _WakeError(RuntimeError):
 
 
 def _exchange(method, path, body, headers, local):
-    key = (UPSTREAM_HOST, UPSTREAM_PORT, http.client.HTTPConnection, local)
+    connection = http.client.HTTPSConnection if UPSTREAM.scheme == "https" else http.client.HTTPConnection
+    key = (UPSTREAM_HOST, UPSTREAM_PORT, connection, local)
     try:
         previous, conn = _idle_connections.get_nowait()
     except Empty:
@@ -195,7 +196,6 @@ def _exchange(method, path, body, headers, local):
         if previous != key:
             conn.close()
             conn = None
-
     for attempt in range(2):
         if conn is None:
             if local:
@@ -203,7 +203,7 @@ def _exchange(method, path, body, headers, local):
                     _lifecycle.ensure_running()
                 except (OSError, RuntimeError) as exc:
                     raise _WakeError(str(exc)) from exc
-            conn = http.client.HTTPConnection(UPSTREAM_HOST, UPSTREAM_PORT, timeout=600)
+            conn = connection(UPSTREAM_HOST, UPSTREAM_PORT, timeout=600)
         try:
             conn.request(method, path, body=body or None, headers=headers)
             resp = conn.getresponse()
@@ -366,7 +366,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
 
         local = (
             UPSTREAM_HOST in ("127.0.0.1", "localhost")
-            and UPSTREAM_PORT == 8000
+            and _lifecycle.MANAGED and UPSTREAM_PORT == _lifecycle.PORT
             and parsed_path.startswith("/v1/")
         )
 
@@ -388,12 +388,19 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 self.wfile.write(err)
                 return
 
+        if parsed_path.startswith("/v1/"):
+            path = UPSTREAM.path.rstrip("/") + path[3:]
+        api_key = os.getenv("FRUGAL_LLM_API_KEY")
         fwd_headers: dict[str, str] = {}
         for k, v in self.headers.items():
             kl = k.lower()
+            if kl == "authorization" and (api_key or not local):
+                continue
             if kl in {"host", "content-length", "connection", "transfer-encoding", "accept-encoding"}:
                 continue
             fwd_headers[k] = v
+        if api_key:
+            fwd_headers["Authorization"] = f"Bearer {api_key}"
         fwd_headers["Host"] = f"{UPSTREAM_HOST}:{UPSTREAM_PORT}"
         if raw_body or method in ("POST", "PUT", "PATCH"):
             fwd_headers["Content-Length"] = str(len(raw_body))
@@ -439,7 +446,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 self.close_connection = True
                 return
             wake = isinstance(exc, _WakeError)
-            prefix = "failed to auto-start neutrino-2" if wake else "upstream neutrino-2 error"
+            prefix = "failed to auto-start backend" if wake else "upstream backend error"
             err = json.dumps({"error": {"message": f"{prefix}: {exc}"}}).encode("utf-8")
             self.send_response(503 if wake else 502)
             self.send_header("Content-Type", "application/json")
@@ -458,8 +465,8 @@ class ProxyHandler(BaseHTTPRequestHandler):
             payload = json.dumps(
                 {
                     "status": "ok",
-                    "proxy": "neutrino2-responses-proxy",
-                    "upstream": f"http://{UPSTREAM_HOST}:{UPSTREAM_PORT}",
+                    "proxy": "frugal-responses-proxy",
+                    "upstream": f"{UPSTREAM.scheme}://{UPSTREAM_HOST}:{UPSTREAM_PORT}",
                 }
             ).encode("utf-8")
             self.send_response(200)

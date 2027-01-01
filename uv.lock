@@ -492,7 +492,7 @@ wheels = [
 ]
 
 [[package]]
-name = "neutrino2-agent-kit"
+name = "frugal-llm-forge"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [

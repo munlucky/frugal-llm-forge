@@ -1,4 +1,4 @@
-"""On-demand Fermion lifecycle. Only the direct parent may stop a server."""
+"""On-demand server lifecycle. Only the direct parent may stop a server."""
 
 from __future__ import annotations
 
@@ -8,25 +8,51 @@ import sys
 import time
 from pathlib import Path
 
-from .lazy import Lazy, gettempdir, which
+from .backends import get_backend
+from .lazy import Lazy, gettempdir
 from .locking import file_lock
+from .profiles import selected
 
-http, shutil, subprocess, urllib = map(Lazy, ("http", "shutil", "subprocess", "urllib"))
+http, subprocess, urllib = map(Lazy, ("http", "subprocess", "urllib"))
 
-HOST = os.environ.get("NEUTRINO2_HOST", "127.0.0.1")
-PORT = int(os.environ.get("NEUTRINO2_PORT", "8000"))
-HEALTH_URL = f"http://{HOST}:{PORT}/health"
-FERMION_BIN = os.path.expanduser(
-    os.environ.get("FERMION_BIN") or which("fermion") or "~/.local/bin/fermion"
+PROFILE = selected()
+BACKEND = get_backend(os.getenv("FRUGAL_LLM_BACKEND") or PROFILE.get("backend", "fermion"))
+if PROFILE and PROFILE["backend"] != BACKEND.name:
+    raise ValueError("FRUGAL_LLM_BACKEND conflicts with FRUGAL_LLM_PROFILE")
+config = PROFILE.get("lifecycle", {})
+inference = PROFILE.get("inference", {})
+health_config = PROFILE.get("health", {})
+HOST = os.getenv("FRUGAL_LLM_HOST", config.get("host", "127.0.0.1"))
+PORT = int(os.getenv("FRUGAL_LLM_PORT", config.get("port", BACKEND.default_port)))
+origin = f"http://{HOST}:{PORT}"
+override = any(os.getenv("FRUGAL_LLM_" + key) for key in ("HOST", "PORT", "BASE_URL"))
+BASE_URL = (
+    os.getenv("FRUGAL_LLM_BASE_URL") or (None if override else inference.get("baseUrl")) or origin + "/v1"
+).rstrip("/")
+MODEL = os.getenv("FRUGAL_LLM_MODEL") or inference.get(
+    "model", "neutrino-2" if BACKEND.name == "fermion" else "local"
 )
-LOG_PATH = Path.home() / ".fermion/logs/neutrino2-serve.log"
-STATE = Path(gettempdir()) / f"neutrino2-{PORT}"
+default_health = (
+    BASE_URL + "/models" if BACKEND.name == "openai_compat" else BASE_URL.removesuffix("/v1") + "/health"
+)
+HEALTH_URL = (
+    os.getenv("FRUGAL_LLM_HEALTH_URL") or (None if override else health_config.get("url")) or default_health
+)
+MANAGED = (
+    BACKEND.binary_env is not None
+    and config.get("mode") != "external"
+    and HOST in ("127.0.0.1", "localhost")
+    and BASE_URL in (f"http://127.0.0.1:{PORT}/v1", f"http://localhost:{PORT}/v1")
+)
+FERMION_BIN = BACKEND.executable() if BACKEND.name == "fermion" else None
+LOG_PATH = Path.home() / ".frugal/logs" / f"{BACKEND.name}-{PORT}.log"
+STATE = Path(gettempdir()) / f"frugal-{BACKEND.name}-{PORT}"
 if os.name == "posix":
     STATE = STATE.with_name(f"{STATE.name}-{os.getuid()}")
 START_LOCK_FILE = STATE / "start.lock"
 OWNER = STATE / "owner"
 LAST_USED_FILE = STATE / "last_used"
-IDLE_STOP_SEC = int(os.environ.get("NEUTRINO2_IDLE_STOP_SEC", "0"))
+IDLE_STOP_SEC = int(os.environ.get("FRUGAL_LLM_IDLE_STOP_SEC", "0"))
 
 
 def touch_activity() -> None:
@@ -44,54 +70,33 @@ def touch_activity() -> None:
 
 def get_health(timeout: float = 1.5) -> dict | None:
     try:
-        with urllib.request.urlopen(HEALTH_URL, timeout=timeout) as response:
+        request = HEALTH_URL
+        if (key := os.getenv("FRUGAL_LLM_API_KEY")) and same_origin():
+            request = urllib.request.Request(HEALTH_URL, headers={"Authorization": f"Bearer {key}"})
+        with urllib.request.urlopen(request, timeout=timeout) as response:
             if response.status == 200:
-                data = json.load(response)
-                if (
-                    isinstance(data, dict)
-                    and data.get("status") == "ok"
-                    and data.get("model") == "neutrino-2"
-                ):
-                    return data
+                return BACKEND.parse_health(json.load(response))
     except (OSError, ValueError, http.client.HTTPException):
         pass
     return None
 
 
-def fermion_entry() -> list[str]:
-    """Return the command for Fermion, through pinned_serve if its interpreter is known."""
-    try:
-        with open(FERMION_BIN, "rb") as script:
-            first = script.readline(4096)
-    except OSError:
-        return [FERMION_BIN]
-    python = os.fsdecode(first[2:].strip()) if first.startswith(b"#!") else ""
-    # Only a plain interpreter path. An env or sh wrapper says nothing about the environment.
-    if os.path.basename(python).startswith("python") and os.path.isabs(python) and os.access(python, os.X_OK):
-        return [python, str(Path(__file__).with_name("pinned_serve.py"))]
-    return [FERMION_BIN]
+def same_origin():
+    from urllib.parse import urlsplit
+
+    return urlsplit(BASE_URL)[:2] == urlsplit(HEALTH_URL)[:2]
 
 
-def serve_command() -> list[str]:
-    return [
-        *fermion_entry(),
-        "serve",
-        "neutrino-2",
-        "--host",
-        HOST,
-        "--port",
-        str(PORT),
-        "--ctx",
-        "131k",
-        "--kv",
-        "auto",
-        "--effort",
-        "low",
-        "--temperature",
-        "0",
-        "--max-new-ceiling",
-        "16384",
-    ]
+def fermion_entry():
+    from .backends.fermion import fermion_entry
+
+    return fermion_entry(FERMION_BIN)
+
+
+def serve_command():
+    if not MANAGED:
+        raise ValueError("External profile has no local command")
+    return BACKEND.build_serve_command(PROFILE, HOST, PORT)
 
 
 def _idle() -> bool:
@@ -138,10 +143,13 @@ def run_watchdog(token: str) -> int:
         return server.wait()
 
 
-def ensure_running(startup_timeout: float = 45.0) -> dict:
+def ensure_running(startup_timeout: float = health_config.get("startupTimeoutMs", 45000) / 1000) -> dict:
     touch_activity()
     if health := get_health(timeout=1):
         return health
+    if not MANAGED:
+        raise RuntimeError(f"External backend unavailable at {HEALTH_URL}")
+    serve_command()  # Validate model settings before spawning the watchdog.
     with file_lock(START_LOCK_FILE):
         if health := get_health(timeout=1):
             touch_activity()
@@ -156,7 +164,7 @@ def ensure_running(startup_timeout: float = 45.0) -> dict:
             from uuid import uuid4
 
             proc = subprocess.Popen(
-                [sys.executable, "-m", "neutrino2_kit.lifecycle", "--watchdog", uuid4().hex],
+                [sys.executable, "-m", "frugal_llm_forge.lifecycle", "--watchdog", uuid4().hex],
                 stdin=subprocess.DEVNULL,
                 stdout=log,
                 stderr=subprocess.STDOUT,
@@ -165,16 +173,16 @@ def ensure_running(startup_timeout: float = 45.0) -> dict:
         deadline = time.monotonic() + startup_timeout
         while time.monotonic() < deadline:
             if proc.poll() is not None:
-                raise RuntimeError(f"fermion serve exited early (code={proc.returncode}); check {LOG_PATH}")
+                raise RuntimeError(f"{BACKEND.name} exited early (code={proc.returncode}); check {LOG_PATH}")
             if health := get_health():
                 touch_activity()
                 return health
             time.sleep(0.25)
-        raise TimeoutError(f"Timed out waiting {startup_timeout:.0f}s for Neutrino-2 at {HEALTH_URL}")
+        raise TimeoutError(f"Timed out waiting {startup_timeout:.0f}s for {BACKEND.name} at {HEALTH_URL}")
 
 
 def stop_server() -> bool:
-    if not OWNER.is_file():
+    if not MANAGED or not OWNER.is_file():
         return False
     with file_lock(START_LOCK_FILE):
         try:

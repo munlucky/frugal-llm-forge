@@ -3,9 +3,9 @@ requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "neutrino2-agent-kit"
+name = "frugal-llm-forge"
 version = "0.1.0"
-description = "Local Neutrino-2 MCP worker, server lifecycle and Responses API proxy"
+description = "Multi-backend local LLM MCP worker, server lifecycle and Responses API proxy"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
@@ -16,16 +16,18 @@ dependencies = ["httpx>=0.27", "mcp>=2,<3", "filelock>=3.12", "tomlkit>=0.13", "
 dev = ["pytest>=8", "ruff>=0.9"]
 
 [project.scripts]
-neutrino2-kit = "neutrino2_kit.cli:main"
-neutrino2-mcp = "neutrino2_kit.mcp_server:main"
-neutrino2-proxy = "neutrino2_kit.responses_proxy:main"
+flf = "frugal_llm_forge.cli:main"
+frugal-llm = "frugal_llm_forge.cli:main"
+frugal-mcp = "frugal_llm_forge.mcp_server:main"
+frugal-proxy = "frugal_llm_forge.responses_proxy:main"
 
 [tool.setuptools]
-packages = ["neutrino2_kit", "neutrino2_adapters"]
-package-dir = {neutrino2_kit = "src/neutrino2_kit", neutrino2_adapters = "adapters"}
+packages = ["frugal_llm_forge.backends", "frugal_profiles", "frugal_llm_forge", "frugal_adapters"]
+package-dir = {frugal_profiles = "profiles", frugal_llm_forge = "src/frugal_llm_forge", frugal_adapters = "adapters"}
 
 [tool.setuptools.package-data]
-neutrino2_adapters = ["codex-isolated/*", "launchd/*.plist", "skills/*/SKILL.md"]
+frugal_profiles = ["*/*.json"]
+frugal_adapters = ["codex-isolated/*", "launchd/*.plist", "skills/*/SKILL.md"]
 
 [tool.ruff]
 line-length = 110

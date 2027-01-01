@@ -1,9 +1,9 @@
 {
   "mcp": {
-    "neutrino2-worker": {
+    "frugal-llm-worker": {
       "type": "local",
       "command": [
-        "neutrino2-mcp"
+        "frugal-mcp"
       ],
       "enabled": true
     }

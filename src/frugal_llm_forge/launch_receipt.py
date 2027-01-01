@@ -19,11 +19,11 @@ from . import lifecycle, sync_config
 from .files import ADAPTERS
 
 NAME = ".launch-receipt"
-MAGIC = "neutrino2-launch-1"
+MAGIC = "frugal-launch-1"
 ENVIRONMENT = (
-    "HOME", "PRIMARY_CODEX_HOME", "NEUTRINO2_CODEX_HOME", "NEUTRINO2_CODEX_EXCLUDED_MCPS",
-    "NEUTRINO2_CODEX_PROFILE",
-    "NEUTRINO2_PROXY_PORT", "NEUTRINO2_PORT", "TMPDIR", "TEMP", "TMP", "PYTHONHOME",
+    "HOME", "PRIMARY_CODEX_HOME", "FRUGAL_CODEX_HOME", "FRUGAL_CODEX_EXCLUDED_MCPS",
+    "FRUGAL_CODEX_PROFILE",
+    "FRUGAL_LLM_PROXY_PORT", "FRUGAL_LLM_PORT", "TMPDIR", "TEMP", "TMP", "PYTHONHOME",
 )
 # Perl compares whole seconds. A file changed this recently could change again unnoticed.
 RACY_SECONDS = 2
@@ -121,8 +121,8 @@ def _collect():
     for name in ENVIRONMENT:
         facts.env(name)
     # A kit wrapper may extend PYTHONPATH. Record the launcher's own value.
-    facts.add("P", "PYTHONPATH", os.environ.get("NEUTRINO2_LAUNCH_PYTHONPATH", ""))
-    kit, python = os.environ["NEUTRINO2_LAUNCH_KIT"], os.environ["NEUTRINO2_LAUNCH_PYTHON"]
+    facts.add("P", "PYTHONPATH", os.environ.get("FRUGAL_LLM_LAUNCH_PYTHONPATH", ""))
+    kit, python = os.environ["FRUGAL_LLM_LAUNCH_KIT"], os.environ["FRUGAL_LLM_LAUNCH_PYTHON"]
     facts.add("K", kit, python)
     facts.command(kit)
     _require(_is_python(facts.command(python)))
@@ -137,7 +137,7 @@ def _collect():
     for raw, resolved in (
         (os.getenv("PRIMARY_CODEX_HOME", "~/.codex"), src),
         ("~", home),
-        (os.getenv("NEUTRINO2_CODEX_HOME", "~/.fermion/codex-home"), dst),
+        (os.getenv("FRUGAL_CODEX_HOME", "~/.fermion/codex-home"), dst),
     ):
         _require(facts.resolve(os.path.expanduser(raw)) == str(resolved))
     config, output, profile, links = sync_config._files(src, dst)

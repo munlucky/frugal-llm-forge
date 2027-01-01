@@ -1,0 +1,50 @@
+{
+  "schemaVersion": 2,
+  "hardware": {
+    "os": "Windows AMD64",
+    "cpu": "Ryzen 7 5700G",
+    "ramGB": 64,
+    "gpu": "RTX 2070",
+    "vramGB": 8,
+    "cuda": "12.8"
+  },
+  "backend": "fermion",
+  "runtimeInfo": {
+    "version": "0.3.46"
+  },
+  "modelInfo": {
+    "contextWindow": 16384,
+    "family": "Neutrino-2",
+    "ramLayers": 6,
+    "totalLayers": 24
+  },
+  "lifecycle": {
+    "mode": "managed-process",
+    "port": 8000,
+    "args": [
+      "--effort",
+      "low",
+      "--temperature",
+      "0"
+    ]
+  },
+  "health": {
+    "url": "http://127.0.0.1:8000/health",
+    "startupTimeoutMs": 180000
+  },
+  "inference": {
+    "baseUrl": "http://127.0.0.1:8000/v1",
+    "model": "neutrino-2",
+    "temperature": 0
+  },
+  "benchmarks": {
+    "date": "2027-01-01",
+    "correct": 3,
+    "questions": 3,
+    "prefillTps": 861,
+    "greedyTps": 39.74,
+    "temp06Tps": 37.99,
+    "analysisSeconds": 7.26
+  },
+  "id": "win-rtx2070-8gb-ram64gb/neutrino-2-fermion"
+}
