@@ -136,6 +136,11 @@ def test_supervised_start(state, monkeypatch):
     monkeypatch.setattr(life.subprocess, "Popen", popen)
     assert life.ensure_running() == health
     assert popen.call_args.args[0][:4] == [sys.executable, "-m", "frugal_llm_forge.lifecycle", "--watchdog"]
+    if life.os.name == "nt":
+        flags = popen.call_args.kwargs["creationflags"]
+        assert flags & subprocess.CREATE_NO_WINDOW
+        assert flags & subprocess.CREATE_NEW_PROCESS_GROUP
+        assert not (flags & subprocess.DETACHED_PROCESS)
     assert life.LAST_USED_FILE.exists()
 
 

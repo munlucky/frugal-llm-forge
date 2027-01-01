@@ -122,9 +122,10 @@ def _should_stop(pid: int) -> bool:
 def run_watchdog(token: str) -> int:
     # Keep the OS child handle even with idle shutdown disabled. A stale
     # state file or an unrelated PID returned by /health cannot be signalled.
+    server_options = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
     with (
         file_lock(STATE / "server.lock", 0),
-        subprocess.Popen(serve_command(), stdin=subprocess.DEVNULL) as server,
+        subprocess.Popen(serve_command(), stdin=subprocess.DEVNULL, **server_options) as server,
     ):
         try:
             OWNER.write_text(token, encoding="ascii")
@@ -156,7 +157,7 @@ def ensure_running(startup_timeout: float = health_config.get("startupTimeoutMs"
             return health
         LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
         options = (
-            {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS}
+            {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW}
             if os.name == "nt"
             else {"start_new_session": True}
         )
