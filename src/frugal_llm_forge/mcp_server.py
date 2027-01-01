@@ -835,6 +835,9 @@ def _call_frugal_sync(
 
             if _lifecycle.BACKEND.name != "fermion":
                 payload.pop("reasoning_effort")
+                if (local and _lifecycle.BACKEND.name == "llama_cpp" and effort == "none"
+                        and _lifecycle.inference.get("disableThinkingForNone") is True):
+                    payload["chat_template_kwargs"] = {"enable_thinking": False}
             elif local and effort == "low":
                 payload["thinking_budget"] = LOW_THINKING_TOKENS
 

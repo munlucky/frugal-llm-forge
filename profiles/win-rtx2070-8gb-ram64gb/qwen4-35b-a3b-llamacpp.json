@@ -58,7 +58,8 @@
   "inference": {
     "baseUrl": "http://127.0.0.1:8080/v1",
     "model": "qwen4-35b-a3b",
-    "temperature": 0
+    "temperature": 0,
+    "disableThinkingForNone": true
   },
   "benchmarks": {
     "date": "2027-01-01",
