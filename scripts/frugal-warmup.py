@@ -44,7 +44,15 @@ def _claim_spawn(stamp_file: Path) -> bool:
                 return False
             if 0 <= age < COOLDOWN_SEC:
                 return False
-            stamp_file.unlink(missing_ok=True)
+            # Reclaim by renaming, not unlinking: only one racer can move
+            # the stale stamp, so nobody can delete a fresh stamp another
+            # session just created and then spawn alongside it.
+            trash = stamp_file.with_name(f"{stamp_file.name}.stale-{os.getpid()}")
+            try:
+                os.rename(stamp_file, trash)
+            except OSError:
+                return False
+            trash.unlink(missing_ok=True)
             continue
         with os.fdopen(fd, "w", encoding="ascii") as stamp:
             stamp.write(str(time.time()))
