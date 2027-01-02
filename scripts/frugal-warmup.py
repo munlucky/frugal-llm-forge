@@ -14,14 +14,13 @@ import tempfile
 import time
 from pathlib import Path
 
-HOST = os.environ.get("FRUGAL_LLM_HOST", "127.0.0.1")
-PORT = int(os.environ.get("FRUGAL_LLM_PORT", "8080"))
-FLF_BIN = Path.home() / ".local" / "bin" / ("flf.exe" if os.name == "nt" else "flf")
-STAMP_FILE = Path(tempfile.gettempdir()) / f"frugal-warmup-{PORT}.stamp"
 COOLDOWN_SEC = 120.0
+# Keep the probe well inside the <100ms exit contract even when the port
+# is firewalled and the connect would otherwise hang until timeout.
+PORT_PROBE_TIMEOUT_SEC = 0.05
 
 
-def _port_open(host: str, port: int, timeout: float = 0.15) -> bool:
+def _port_open(host: str, port: int, timeout: float = PORT_PROBE_TIMEOUT_SEC) -> bool:
     try:
         with socket.create_connection((host, port), timeout=timeout):
             return True
@@ -29,12 +28,28 @@ def _port_open(host: str, port: int, timeout: float = 0.15) -> bool:
         return False
 
 
-def _recent_spawn() -> bool:
-    try:
-        age = time.time() - STAMP_FILE.stat().st_mtime
-        return 0 <= age < COOLDOWN_SEC
-    except OSError:
-        return False
+def _claim_spawn(stamp_file: Path) -> bool:
+    """Atomically claim the right to spawn, honouring the cooldown.
+
+    O_EXCL creation means simultaneous session starts cannot both spawn.
+    A stamp older than the cooldown is stale and may be reclaimed once.
+    """
+    for _ in range(2):
+        try:
+            fd = os.open(stamp_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            try:
+                age = time.time() - stamp_file.stat().st_mtime
+            except OSError:
+                return False
+            if 0 <= age < COOLDOWN_SEC:
+                return False
+            stamp_file.unlink(missing_ok=True)
+            continue
+        with os.fdopen(fd, "w", encoding="ascii") as stamp:
+            stamp.write(str(time.time()))
+        return True
+    return False
 
 
 def _spawn_detached(cmd: list[str]) -> None:
@@ -72,14 +87,25 @@ def _spawn_detached(cmd: list[str]) -> None:
 
 
 def main() -> int:
+    # Everything that can fail (env parsing, home lookup, file and socket
+    # I/O) runs inside this guard: a malformed FRUGAL_LLM_PORT or a
+    # missing home directory must still exit silently with code 0.
     try:
-        if not FLF_BIN.is_file():
+        host = os.environ.get("FRUGAL_LLM_HOST", "127.0.0.1")
+        port = int(os.environ.get("FRUGAL_LLM_PORT", "8080"))
+        flf_bin = Path.home() / ".local" / "bin" / ("flf.exe" if os.name == "nt" else "flf")
+        stamp_file = Path(tempfile.gettempdir()) / f"frugal-warmup-{port}.stamp"
+        if not flf_bin.is_file() or _port_open(host, port):
             return 0
-        if _port_open(HOST, PORT) or _recent_spawn():
+        if not _claim_spawn(stamp_file):
             return 0
-        STAMP_FILE.write_text(str(time.time()), encoding="ascii")
-        _spawn_detached([str(FLF_BIN), "serve", "start"])
-    except (OSError, ValueError):
+        try:
+            _spawn_detached([str(flf_bin), "serve", "start"])
+        except OSError:
+            # A failed spawn must not block retries for the whole cooldown.
+            stamp_file.unlink(missing_ok=True)
+            return 0
+    except (OSError, RuntimeError, ValueError):
         return 0
     return 0
 
