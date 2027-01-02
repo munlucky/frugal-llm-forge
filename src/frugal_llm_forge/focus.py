@@ -5,7 +5,10 @@ returns None when the names do not settle what to read. The caller then sends th
 """
 
 import ast
+import hashlib
 import re
+import threading
+from collections import OrderedDict
 
 MAX_MATCHES = 6
 MAX_DEPENDENCY_CHARS = 6000
@@ -29,7 +32,8 @@ class _Item:
 
 class _File:
     def __init__(self, path, text):
-        self.path, self.lines = path, text.splitlines()
+        self.path = path
+        self.lines = text.replace("\r\n", "\n").replace("\r", "\n").removesuffix("\n").split("\n")
         self.tree = ast.parse(text)
         self.items = list(self._collect(self.tree))
 
@@ -51,6 +55,27 @@ class _File:
         """Return the innermost listed definition around a line."""
         around = [i for i in self.items if i.first <= line <= i.last]
         return max(around, key=lambda i: (i.first, -i.last), default=None)
+
+
+_parsed = OrderedDict()
+_parse_lock = threading.Lock()
+
+
+def _parsed_file(path, text):
+    """Share read-only syntax between selectors, never cache a filesystem read."""
+    if len(text) > 65536:
+        return _File(path, text)
+    key = (path, hashlib.sha256(text.encode()).digest())
+    with _parse_lock:
+        if key in _parsed:
+            _parsed.move_to_end(key)
+            return _parsed[key]
+    parsed = _File(path, text)
+    with _parse_lock:
+        _parsed[key] = parsed
+        if len(_parsed) > 16:
+            _parsed.popitem(last=False)
+    return parsed
 
 
 def _statements(scope):
@@ -155,7 +180,7 @@ def _dependencies(chosen, files):
 
 def _render(items):
     out = []
-    for file in dict.fromkeys(i.path for i in items):
+    for file in sorted({i.path for i in items}, key=lambda f: f.path):
         spans = sorted({(i.first, i.last) for i in items if i.path is file})
         out.append(f"=== FILE: {file.path} === [EXCERPT]")
         end = 0
@@ -172,7 +197,7 @@ def select(task, sources):
     if _WHOLE.search(_FILE.sub(" ", re.sub(r"`[^`]*`", " ", task))):
         return None
     try:
-        files = [_File(path, text) for path, text in sources]
+        files = [_parsed_file(path, text) for path, text in sorted(sources)]
     except (SyntaxError, ValueError, RecursionError):
         return None  # Another language, or a file cut in the middle.
     chosen = _named(task, files)
@@ -216,7 +241,7 @@ def exact_functions(question, sources, symbol=None):
     for index, (path, text) in enumerate(sources, 1):
         if not path.endswith((".py", ".pyi")):
             continue
-        for qualified, node in _functions(ast.parse(text)):
+        for qualified, node in _functions(_parsed_file(path, text).tree):
             name = node.name
             if name not in words and qualified not in words:
                 continue

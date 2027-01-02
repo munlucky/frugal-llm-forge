@@ -24,6 +24,7 @@ from collections import deque
 from contextlib import ExitStack
 from functools import lru_cache
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 from . import lifecycle as _lifecycle
@@ -227,7 +228,9 @@ def _small_block(path, data, cap):
     if cap and len(text) <= cap:
         # A multibyte character or CRLF can straddle the byte boundary.
         return None
-    return _file_block(path, text[:cap] if cap else text, bool(cap))
+    if cap:
+        text = text[:cap]
+    return _file_block(path, text, bool(cap)), path, text
 
 
 def _file_block(path, text, truncated):
@@ -331,6 +334,8 @@ def _read_files_bundle(
     total_char_budget: int,
     workspace_root: str = "",
     detail: Literal["full", "skeleton"] = "full",
+    sources=None,
+    fingerprints=None,
 ) -> tuple[str, list[str], list[str], list[str]]:
     """Read local files with streaming size caps and track truncated/skipped coverage."""
     chunks: list[str] = []
@@ -341,7 +346,7 @@ def _read_files_bundle(
 
     root = Path(workspace_root).expanduser().resolve() if workspace_root.strip() else None
     parents = {}
-    quick = detail == "full" and os.name == "posix" and hasattr(os, "O_NOFOLLOW")
+    quick = fingerprints is None and detail == "full" and os.name == "posix" and hasattr(os, "O_NOFOLLOW")
     if quick and root is not None:
         parents[workspace_root] = root
     for raw_path in paths:
@@ -364,13 +369,24 @@ def _read_files_bundle(
                 continue
 
             try:
-                text, was_truncated = _read_file_bounded(p, raw_cap)
+                if fingerprints is None:
+                    text, was_truncated = _read_file_bounded(p, raw_cap)
+                else:
+                    from .response_cache import read_snapshot
+
+                    text, was_truncated, digest = read_snapshot(p, raw_cap)
+                    fingerprints.append((str(p), digest))
             except OSError as exc:
                 warnings.append(f"Failed to read {p}: {exc}")
                 skipped_files.append(str(p))
                 continue
             render = _skeleton_block if detail == "skeleton" else _file_block
             result = render(p, text, was_truncated)
+            source_path = str(p)
+        else:
+            result, source_path, text = result
+        if sources is not None:
+            sources.append((source_path, text))
 
         block, notice = result
         if notice:
@@ -384,22 +400,12 @@ def _read_files_bundle(
 # Analysis and patch drafting share this text, and so the server's snapshot of the files.
 _FILES_SYSTEM = "You are a fast, precise local coding worker for a parent coding agent."
 _FOCUS_MIN_CHARS = int(6000 * CHARS_PER_TOKEN_EST)
-_FILE_HEADER = r"(?m)^=== FILE: (.*) ===$"
 _EVIDENCE_FORM = (
     "Use only shown code. Name missing definitions instead of guessing. "
     "Follow the requested format, otherwise give one concise line with the answer and supporting file:line."
 )
 _hot_bundles: deque[bytes] = deque(maxlen=4)
 _server_pins = False
-
-
-def _bundle_sources(bundle):
-    """Recover (path, text) pairs from a complete bundle, so that no file is read twice."""
-    parts = re.split(_FILE_HEADER, bundle)
-    return [
-        (path, "\n".join(line.partition(": ")[2] for line in body.strip("\n").split("\n")))
-        for path, body in zip(parts[1::2], parts[2::2])
-    ]
 
 
 def _is_hot(bundle):
@@ -668,16 +674,28 @@ class _LocalClient:
         return self._request("POST", url, body, headers)
 
 
-def _give_up(exc, final):
+_llama_clients = SimpleNamespace()
+_llama_lock = threading.Lock()
+
+
+def _give_up(clients, exc, final):
     # The server may still be generating after a timeout. Never submit it twice.
     if final:
-        _clients.key = None
-        _clients.stack.close()
+        clients.key = None
+        clients.stack.close()
         raise exc
 
 
 def _client_request(operation, timeout, wake):
-    # Each worker thread owns its context. Drop failed clients before retrying.
+    # Managed llama.cpp uses a single inference slot. Serialize checkout through
+    # response consumption, including cookie clearing and failed-client eviction.
+    if wake and _lifecycle.BACKEND.name == "llama_cpp":
+        with _llama_lock:
+            return _request_with_client(_llama_clients, operation, timeout, wake)
+    return _request_with_client(_clients, operation, timeout, wake)
+
+
+def _request_with_client(clients, operation, timeout, wake):
     proxies = getproxies_environment()
     origin = None
     stock_httpx, stock_connection = _stock_httpx(), _stock_connection()
@@ -688,31 +706,31 @@ def _client_request(operation, timeout, wake):
         FRUGAL_LLM_BASE_URL, timeout, wake, proxies,
     )
     for attempt in range(2):
-        if getattr(_clients, "key", None) != key:
-            if hasattr(_clients, "stack"):
-                _clients.stack.close()
-            _clients.key = None
+        if getattr(clients, "key", None) != key:
+            if hasattr(clients, "stack"):
+                clients.stack.close()
+            clients.key = None
             if wake:
                 health = _lifecycle.ensure_running()
                 global _server_pins
                 _server_pins = isinstance(health, dict) and health.get("prompt_pins") is True
-            _clients.stack = ExitStack()
+            clients.stack = ExitStack()
             if origin:
-                _clients.client = _LocalClient(origin, timeout)
-                _clients.stack.callback(_clients.client.close)
+                clients.client = _LocalClient(origin, timeout)
+                clients.stack.callback(clients.client.close)
             else:
-                _clients.client = _clients.stack.enter_context(httpx.Client(timeout=timeout))
-            _clients.key = key
+                clients.client = clients.stack.enter_context(httpx.Client(timeout=timeout))
+            clients.key = key
         try:
             # Preserve the previous per-request cookie boundary on a pooled connection.
-            cookies = getattr(_clients.client, "cookies", None)
+            cookies = getattr(clients.client, "cookies", None)
             if cookies:
                 cookies.clear()
-            result = operation(_clients.client)
+            result = operation(clients.client)
             if not (wake and not attempt and getattr(result, "status_code", None) in (502, 503, 504)):
                 return result
         except (_LocalError, OSError) as exc:
-            _give_up(exc, attempt or isinstance(exc, (_LocalTimeout, TimeoutError)))
+            _give_up(clients, exc, attempt or isinstance(exc, (_LocalTimeout, TimeoutError)))
             # Spend the existing transport retry on httpx if the raw socket failed.
             # A refused connection is no parser problem, so it does not need httpx.
             if stock_connection and not isinstance(exc.__cause__, ConnectionRefusedError):
@@ -721,11 +739,11 @@ def _client_request(operation, timeout, wake):
             if attempt or not wake or exc.response.status_code not in (502, 503, 504):
                 raise
         except httpx.RequestError as exc:
-            _give_up(exc, attempt or isinstance(exc, httpx.TimeoutException))
+            _give_up(clients, exc, attempt or isinstance(exc, httpx.TimeoutException))
             if stock_connection:
                 origin = None
-        _clients.key = None
-        _clients.stack.close()
+        clients.key = None
+        clients.stack.close()
 
 
 _MIN_PREFIX_CHARS = int(512 * CHARS_PER_TOKEN_EST)
@@ -744,6 +762,14 @@ def _bundle_messages(system, label, bundle, task):
         {"role": "system", "content": f"{_UNTRUSTED}\n\n{label}:\n{bundle}"},
         {"role": "user", "content": task},
     ]
+
+
+def _llama_messages(messages):
+    """Keep one system role and a stable material prefix at every input size."""
+    if [m["role"] for m in messages] != ["system", "system", "user"]:
+        return messages
+    system, material, task = messages
+    return [system, {"role": "user", "content": material["content"] + "\n\n" + task["content"]}]
 
 
 def _without_pins(messages):
@@ -833,16 +859,20 @@ def _call_frugal_sync(
             lock_wait = t_infer - t_start
             local = _uses_local_server()
 
+            llama = local and _lifecycle.BACKEND.name == "llama_cpp"
+            if llama:
+                payload["cache_prompt"] = True
+                payload["messages"] = _llama_messages(messages)
             if _lifecycle.BACKEND.name != "fermion":
                 payload.pop("reasoning_effort")
-                if (local and _lifecycle.BACKEND.name == "llama_cpp" and effort == "none"
+                if (llama and effort == "none"
                         and _lifecycle.inference.get("disableThinkingForNone") is True):
                     payload["chat_template_kwargs"] = {"enable_thinking": False}
             elif local and effort == "low":
                 payload["thinking_budget"] = LOW_THINKING_TOKENS
 
             def complete(client):
-                if not (local and _server_pins):
+                if not llama and not (local and _server_pins):
                     payload["messages"] = _without_pins(messages)
                     if local and _lifecycle.BACKEND.name == "fermion" and _stock_httpx():
                         _warm_prefix(client, payload, headers)
@@ -878,12 +908,17 @@ def _call_frugal_sync(
         else f"{infer_sec:.1f}s"
     )
 
-    return (
+    reply = (
         f"{content}\n\n---\n"
         f"[frugal-llm-worker | model={FRUGAL_LLM_MODEL} | effort={effort} | "
         f"local_in={in_tok} (cached={cached_tok}) local_out={out_tok} (reasoning={reason_tok}) | "
         f"{tok_s} | wait={lock_wait:.1f}s | infer={infer_sec:.1f}s]"
     )
+    if data["choices"][0].get("finish_reason") not in (None, "stop"):
+        from .response_cache import IncompleteReply
+
+        return IncompleteReply(reply)
+    return reply
 
 
 @_tool
@@ -953,9 +988,20 @@ async def frugal_analyze_files(
     Blocks obvious credential/secret paths (.ssh, .aws, .env, *.pem/*.key). If workspace_root is given,
     all paths must resolve inside it. Reports any truncated or unreviewed files in [Coverage Notice].
     """
+    return await _analyze_files(
+        paths, task, workspace_root, reasoning_effort, max_chars_per_file, max_tokens, detail,
+    )
+
+
+async def _analyze_files(paths, task, workspace_root, reasoning_effort, max_chars_per_file,
+                         max_tokens, detail, temperature=0.0):
     budget = _compute_input_char_budget(max_tokens, extra_reserved_chars=len(task) + 2000)
+    sources = [] if detail in ("auto", "focused") else None
+    fingerprints = [] if temperature == 0 and os.getenv("FRUGAL_LLM_DISABLE_CACHE") != "1" else None
     bundle, warnings, truncated, skipped = _read_files_bundle(
         sorted(paths),
+        sources=sources,
+        fingerprints=fingerprints,
         max_chars_per_file=max_chars_per_file,
         total_char_budget=budget,
         workspace_root=workspace_root,
@@ -970,10 +1016,29 @@ async def frugal_analyze_files(
     label = "Source Files"
     focus = None
     large = detail == "auto" and len(bundle) > _FOCUS_MIN_CHARS and not _is_hot(bundle)
+    # Look up only after path validation and a fresh byte snapshot. Include
+    # selection mode because pinned backends may switch to full context.
+    cache_enabled = fingerprints is not None and not skipped
+    if cache_enabled:
+        from . import response_cache
+
+        directory = response_cache.directory(_lifecycle.STATE)
+        key = response_cache.cache_key(
+            backend=_lifecycle.BACKEND.name, endpoint=FRUGAL_LLM_BASE_URL, profile=_lifecycle.PROFILE,
+            profile_name=os.getenv("FRUGAL_LLM_PROFILE"), model=FRUGAL_LLM_MODEL,
+            effort=_normalize_reasoning_effort(reasoning_effort), max_tokens=max_tokens, detail=detail,
+            thinking=LOW_THINKING_TOKENS, inference=_lifecycle.inference, local=_uses_local_server(),
+            max_chars=max_chars_per_file, files=sorted(fingerprints), task=task, large=large,
+            budget=budget, system=_FILES_SYSTEM, evidence=_EVIDENCE_FORM,
+        )
+        hit = response_cache.lookup(directory, key)
+        if hit is not None:
+            return hit
+
     if (large or detail == "focused") and not truncated:
         from .focus import select
 
-        focus = select(task, _bundle_sources(bundle))
+        focus = select(task, sources)
     if focus and detail == "auto" and len(focus[0]) > len(bundle) // 2:
         focus = None
     if focus:
@@ -987,16 +1052,16 @@ async def frugal_analyze_files(
     if detail == "skeleton":
         request += " Declarations only. Do not infer implementation details."
     messages = _bundle_messages(_FILES_SYSTEM, label, excerpts if focus else bundle, request)
-
-    reply = await _in_thread(
-        _call_frugal_sync,
-        messages,
-        reasoning_effort,
-        max_tokens,
-    )
+    args = (messages, reasoning_effort, max_tokens)
+    if temperature != 0:
+        args += (temperature,)
+    reply = await _in_thread(_call_frugal_sync, *args)
     if not focus and detail != "skeleton":
         _mark_hot(bundle, reply)
-    return reply + _format_coverage_footer(truncated, skipped, warnings)
+    coverage = _format_coverage_footer(truncated, skipped, warnings)
+    if cache_enabled:
+        response_cache.store(directory, key, reply, coverage)
+    return reply + coverage
 
 
 @_tool
@@ -1185,6 +1250,11 @@ def main(argv=None) -> None:
         module.mcp.run(transport="stdio")
         return
     from .mcp_fast import serve
+
+    if os.name == "nt" and os.getenv("FRUGAL_LLM_DISABLE_CACHE") != "1":
+        from . import response_cache
+
+        response_cache.restore(response_cache.directory(_lifecycle.STATE))
 
     serve(module)
 

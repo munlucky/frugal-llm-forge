@@ -2,6 +2,9 @@
 
 import argparse
 import json
+import os
+import threading
+from contextlib import contextmanager
 from pathlib import Path
 
 import httpx
@@ -42,6 +45,31 @@ def _lines(text):
     return text.removesuffix("\n").split("\n")
 
 
+_client_lock = threading.Lock()
+_client = _client_key = None
+
+
+@contextmanager
+def _brief_client():
+    global _client, _client_key
+    with _client_lock:
+        key = (os.getpid(), worker.FRUGAL_LLM_BASE_URL, httpx.Client)
+        if key != _client_key:
+            if _client is not None:
+                _client.close()
+            _client_key = None
+            _client = httpx.Client(trust_env=False, timeout=30)
+            _client_key = key
+        try:
+            _client.cookies.clear()
+            yield _client
+        except Exception:
+            _client_key = None
+            _client.close()
+            _client = None
+            raise
+
+
 def _propose(prompt):
     # A single request to an already running server. No proxies, redirects or auto-wake.
     from . import lifecycle
@@ -64,9 +92,13 @@ def _propose(prompt):
     }
     if lifecycle.BACKEND.name != "fermion":
         payload.pop("reasoning_effort")
+    if lifecycle.BACKEND.name == "llama_cpp":
+        payload["cache_prompt"] = True
+        if lifecycle.inference.get("disableThinkingForNone") is True:
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
     with (
         worker._cross_process_gpu_lock(10),
-        httpx.Client(trust_env=False, timeout=30) as client,
+        _brief_client() as client,
         client.stream(
             "POST",
             f"{worker.FRUGAL_LLM_BASE_URL}/chat/completions",

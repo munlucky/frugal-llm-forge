@@ -51,12 +51,11 @@ def test_catalog_is_current():
     assert mcp_fast._installed(mcp_catalog.VERSIONS), message
 
 
-@posix
 def test_mcp_matches_sdk():
     expected, _ = session(SDK, COMMON + RARE)
     common, log = session(FAST, COMMON)
     assert common == expected[: len(common)]
-    if sys.version_info < (3, 13):
+    if os.name == "nt" or sys.version_info < (3, 13):
         assert log.split()[-1] == "False"  # The SDK was never imported.
     assert session(FAST, COMMON + RARE)[0] == expected
 

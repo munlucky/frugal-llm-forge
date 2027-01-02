@@ -43,6 +43,32 @@ def signature(worker):
     ])
 
 
+def _compatible_catalog(worker, catalog):
+    current = signature(worker)
+    if current == catalog.SIGNATURE:
+        return catalog
+    if os.name != "nt" or sys.version_info < (3, 13):
+        return None
+
+    # Python 3.13 removes the suite indentation from multiline docstrings.
+    # Reconcile only that change and emit this interpreter's exact descriptions.
+    from types import SimpleNamespace
+
+    listing = json.loads(catalog.LISTS["tools/list"])
+    expected = catalog.SIGNATURE
+    for fn, tool in zip(worker._TOOLS, listing["tools"]):
+        old = tool["description"]
+        if fn.__doc__ != old.replace("\n    ", "\n"):
+            return None
+        expected = expected.replace(repr(old), repr(fn.__doc__), 1)
+        tool["description"] = fn.__doc__
+    if current != expected:
+        return None
+    lists = catalog.LISTS.copy()
+    lists["tools/list"] = json.dumps(listing, ensure_ascii=False, separators=(",", ":"))
+    return SimpleNamespace(INITIALIZE=catalog.INITIALIZE, LISTS=lists)
+
+
 def _installed(versions):
     """Compare installed SDK versions by directory name. importlib.metadata is slow."""
     for package, version in versions.items():
@@ -147,9 +173,15 @@ def _encode(message):
 
 def _divert(fd, target):
     """Move a wire descriptor out of reach of tools and child processes, as the SDK does."""
-    import fcntl
+    if os.name == "nt":
+        import msvcrt
 
-    private = fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 3)
+        private = os.dup(fd)
+        msvcrt.setmode(private, os.O_BINARY)
+    else:
+        import fcntl
+
+        private = fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 3)
     os.dup2(target, fd)
     return private
 
@@ -285,6 +317,8 @@ class _Session:
         if self.version is None:
             if method != "initialize" or not _plain_initialize(params):
                 return False
+            if type(params["protocolVersion"]) is not str:
+                return False
             reply = self.catalog.INITIALIZE.get(params["protocolVersion"])
             if reply is None:
                 return False
@@ -415,24 +449,41 @@ class _Session:
 _END = b"\0end of session\n"
 
 
+class _WindowsSession(_Session):
+    def _submit(self, *job):
+        # Keep dispatch on the reader thread. Restore the SDK's normal async
+        # behavior before a later message can transfer control to it.
+        self.turn.acquire()
+        try:
+            self._run(*job)
+        finally:
+            del self.worker._job.call
+
+
 def serve(worker):
     from . import mcp_catalog as catalog
 
     if (
-        os.name != "posix" or catalog.SIGNATURE != signature(worker) or not _installed(catalog.VERSIONS)
+        os.name not in ("posix", "nt") or not _installed(catalog.VERSIONS)
+        or (compatible := _compatible_catalog(worker, catalog)) is None
         or sys.stdin is None or sys.stdout is None or sys.stderr is None
         or [f.fileno() for f in (sys.stdin, sys.stdout)] != [0, 1]
     ):
         worker.mcp.run(transport="stdio")
         return
+    session = _WindowsSession if os.name == "nt" else _Session
+    sys.stdout.flush()
     null = os.open(os.devnull, os.O_RDONLY)
     wire_in, wire_out = _divert(0, null), _divert(1, 2)
     os.close(null)
     try:
-        _Session(worker, catalog, wire_in, wire_out).serve()
+        session(worker, compatible, wire_in, wire_out).serve()
     finally:
         os.dup2(wire_in, 0)
         os.dup2(wire_out, 1)
+        if os.name == "nt":
+            os.close(wire_in)
+            os.close(wire_out)
 
 
 def _refresh_catalog():
